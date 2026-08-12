@@ -634,10 +634,17 @@ class Store:
         return _request_row(row) if row else None
 
     async def count_user_rejections(self, user_id: str) -> int:
-        """Plan 2 扩展：统计某用户被拒/被拉黑的申请数（DESIGN §7.1 可选熔断）。"""
+        """Plan 2 扩展：统计某用户被拒/被拉黑的申请数（DESIGN §7.1 可选熔断）。
+
+        M-4：Plan 6 起 mute_user 屏蔽提议同样带 user_id 落进本表，但被驳回的
+        屏蔽提议不属于"申请"语义，必须排除，否则会污染好友申请的自动拉黑熔断。
+        kind 值硬编码为 'friend'/'group_invite'（即 approval.REQUEST_KINDS）——
+        store 层不反向 import approval（避免循环导入），两处常量需保持同步。
+        """
         cursor = await self.db.execute(
             "SELECT COUNT(*) AS n FROM requests "
-            "WHERE user_id = ? AND status IN ('rejected', 'blocked')",
+            "WHERE user_id = ? AND status IN ('rejected', 'blocked') "
+            "AND kind IN ('friend', 'group_invite')",
             (user_id,),
         )
         row = await cursor.fetchone()

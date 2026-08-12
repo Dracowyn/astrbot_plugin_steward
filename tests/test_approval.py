@@ -132,12 +132,15 @@ class FakeBlacklist:
 class FakeExecutor:
     """ProposalService 替身：只记录 decide() 路由是否正确到达（Task 5 集成用例）。"""
 
-    def __init__(self, result: str | None = None) -> None:
+    def __init__(self, result: str | None = None, raises: Exception | None = None) -> None:
         self.calls: list[tuple] = []
         self.result = result
+        self.raises = raises
 
     async def execute(self, row, approve: bool) -> str | None:
         self.calls.append((row, approve))
+        if self.raises is not None:
+            raise self.raises
         return self.result
 
     def describe(self, row) -> str:
@@ -500,6 +503,22 @@ async def test_decide_routes_proposal_to_executor(store) -> None:
     assert "set_group_add_request" not in dict(client.calls)
 
 
+async def test_decide_proposal_execution_exception_marks_failed_not_stuck(store) -> None:
+    """M-5：提议执行分支没有 try/except 时，异常会穿透 decide()，而该 request 已
+    被 cas_claim_request 置为 processing——expire_stale_requests 只处理 pending，
+    会永久卡死。执行异常必须转成 failed 终态，与既有 set_*_request 分支同规。"""
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+    svc.proposal_executor = FakeExecutor(raises=RuntimeError("db 挂了"))
+
+    result = await svc.decide(rid, "approve", "10001", "command")
+
+    assert "失败" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "failed"  # 不再永久卡在 processing
+
+
 async def test_decide_proposal_without_executor_fails_cleanly(store) -> None:
     client = FakeClient()
     svc, _ = _make_service(store, client)
@@ -537,6 +556,23 @@ async def test_decide_leave_proposal_still_requires_online(store) -> None:
     row = await store.get_request(rid)
     assert row is not None and row.status == "pending"
     assert executor.calls == []
+
+
+async def test_decide_reject_leave_proposal_works_while_offline(store) -> None:
+    """M-7：驳回退群提议是纯本地操作（execute(row, False) 直接 return None），
+    不需要协议端在线——在线检查不应对 approve/reject 一视同仁地拦住 leave_group，
+    否则账号掉线期间管理员连清空待审队列都做不到，冷却机制也无从起算。"""
+    svc, _ = _make_service(store, None)  # client_getter 恒返回 None
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+    executor = FakeExecutor(result=None)
+    svc.proposal_executor = executor
+
+    result = await svc.decide(rid, "reject", "10001", "command")
+
+    assert "拒绝" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "rejected"  # 不再被挡回 pending
+    assert len(executor.calls) == 1
 
 
 async def test_reject_proposal_does_not_trigger_auto_block(store) -> None:

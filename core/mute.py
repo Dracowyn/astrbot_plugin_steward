@@ -11,6 +11,7 @@ DESIGN §17.1），因此这里的每个入参都按不可信处理——档位�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -214,11 +215,19 @@ class MuteService:
         # ProposalService，由 main.initialize 注入（避免构造环）；
         # 未注入时熔断降级只记 error 并拒绝执行，绝不"降级失败就直接屏蔽"。
         self.proposals: Any = None
+        # per-user 串行化锁（M-6）：terminate/force_mute 的"读是否已 active →
+        # 写入"跨了多个 await，并发命中同一用户会各判定"无 active"并各插一行
+        # （双倍扣配额、双倍通知）。同一用户的检查+动作必须互斥；不同用户互不
+        # 阻塞。与 core/tos.py TosService._lock_for 同款字典懒建锁模式。
+        self._locks: dict[str, asyncio.Lock] = {}
 
     # ---------------- 内部小工具 ----------------
 
     def _now(self, now: int | None) -> int:
         return int(self._clock()) if now is None else now
+
+    def _lock_for(self, uid: str) -> asyncio.Lock:
+        return self._locks.setdefault(uid, asyncio.Lock())
 
     def _tiers(self) -> tuple[Tier, ...]:
         return parse_tiers(self._cfg.autonomy.tiers)
@@ -263,23 +272,26 @@ class MuteService:
         tier = resolve_tier(tier_raw, self._tiers())
         clean_reason = self._clean(reason, REASON_LIMIT)
         clean_summary = self._clean(trigger_summary, SUMMARY_LIMIT)
-        refreshed = await self._try_refresh(uid, tier, ts)
-        if refreshed is not None:
-            return refreshed
-        limit_text = check_rate_limit(
-            await self._store.count_mutes_since(ts - 3600),
-            await self._store.count_mutes_since(ts - 86400),
-            self._cfg.autonomy.hourly_limit,
-            self._cfg.autonomy.daily_limit,
-        )
-        if limit_text is not None:
-            return await self._degrade_to_proposal(
-                uid, tier, clean_reason, clean_summary, limit_text, ts,
-                self_id=self_id, platform_id=platform_id,
+        # M-6：check（是否已 active/是否超限）与 act（写入）之间跨了多个 await；
+        # 并发命中同一用户必须互斥，否则两边都判定"无 active"各插一行。
+        async with self._lock_for(uid):
+            refreshed = await self._try_refresh(uid, tier, ts)
+            if refreshed is not None:
+                return refreshed
+            limit_text = check_rate_limit(
+                await self._store.count_mutes_since(ts - 3600),
+                await self._store.count_mutes_since(ts - 86400),
+                self._cfg.autonomy.hourly_limit,
+                self._cfg.autonomy.daily_limit,
             )
-        return await self._create_mute(
-            uid, tier, clean_reason, clean_summary, ts, created_by="auto", source="llm"
-        )
+            if limit_text is not None:
+                return await self._degrade_to_proposal(
+                    uid, tier, clean_reason, clean_summary, limit_text, ts,
+                    self_id=self_id, platform_id=platform_id,
+                )
+            return await self._create_mute(
+                uid, tier, clean_reason, clean_summary, ts, created_by="auto", source="llm"
+            )
 
     async def force_mute(
         self,
@@ -297,14 +309,18 @@ class MuteService:
             return PROTECTED_TEXT
         ts = self._now(now)
         tier = resolve_tier(tier_raw, self._tiers())
-        refreshed = await self._try_refresh(uid, tier, ts)
-        if refreshed is not None:
-            return refreshed
-        return await self._create_mute(
-            uid, tier, self._clean(reason, REASON_LIMIT),
-            self._clean(trigger_summary, SUMMARY_LIMIT), ts,
-            created_by=operator, source="approval",
-        )
+        # M-6：与 terminate() 共享同一把 per-user 锁——两者都会走到
+        # _try_refresh → _create_mute，必须互斥，否则批准提议与 LLM 自主触发
+        # 几乎同时命中同一用户时同样会各插一行。
+        async with self._lock_for(uid):
+            refreshed = await self._try_refresh(uid, tier, ts)
+            if refreshed is not None:
+                return refreshed
+            return await self._create_mute(
+                uid, tier, self._clean(reason, REASON_LIMIT),
+                self._clean(trigger_summary, SUMMARY_LIMIT), ts,
+                created_by=operator, source="approval",
+            )
 
     async def _try_refresh(self, uid: str, tier: Tier, ts: int) -> str | None:
         """已 active 则幂等刷新 until_ts = max(旧, 新)；返回结果文案，否则 None。

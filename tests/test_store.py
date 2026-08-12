@@ -300,3 +300,20 @@ async def test_count_user_rejections(store: Store) -> None:
     assert await store.count_user_rejections("u1") == 2  # rejected + blocked 都计入
     assert await store.count_user_rejections("u2") == 1
     assert await store.count_user_rejections("u9") == 0
+
+
+async def test_count_user_rejections_excludes_mute_proposals(store: Store) -> None:
+    """M-4：Plan 6 起 mute_user 屏蔽提议也带 user_id 落进 requests 表；被驳回的
+    屏蔽提议不属于"申请"语义，不能计进好友申请的自动拉黑熔断（否则管理员驳回
+    两次屏蔽提议就会把对方自动拉黑，语义完全反了）。"""
+    friend = await store.insert_request(**_req_kwargs(user_id="u1", flag="f1"))
+    mute_1 = await store.insert_request(
+        **_req_kwargs(user_id="u1", flag="f2", kind="mute_user")
+    )
+    mute_2 = await store.insert_request(
+        **_req_kwargs(user_id="u1", flag="f3", kind="mute_user")
+    )
+    await store.finalize_request(friend, "rejected", "")
+    await store.finalize_request(mute_1, "rejected", "")
+    await store.finalize_request(mute_2, "rejected", "")
+    assert await store.count_user_rejections("u1") == 1  # 只数 1 条好友申请

@@ -287,7 +287,14 @@ class ApprovalService:
     async def _call_set_request(self, row: RequestRow, approve: bool, reason: str) -> str | None:
         """用行内 self_id 调 set_*_request（§7.2）；成功返回 None，失败返回原因。"""
         if row.kind in PROPOSAL_KINDS:
-            return await self._execute_proposal(row, approve)
+            # M-5：提议执行分支必须与下方 OneBot 分支同规地容错——此时该 request
+            # 已被 cas_claim_request 置为 processing，expire_stale_requests 只处理
+            # pending，异常穿透会让这行永久卡死（既不能重试也不会过期）。
+            try:
+                return await self._execute_proposal(row, approve)
+            except Exception as exc:  # noqa: BLE001 - 提议执行统一容错（DESIGN §14）
+                logger.error("提议执行异常：request_id=%s err=%s", row.id, exc)
+                return str(exc)
         client = self._client_getter(row.self_id)
         if client is None:
             return f"账号 {row.self_id} 不在线"
@@ -367,10 +374,15 @@ class ApprovalService:
         if now > claimed.expires_at:
             await self._store.finalize_request(request_id, "expired", "认领时已过期", now=now)
             return f"审批 #{request_id} 已过期（flag 失效），未执行任何操作。"
-        if (
-            claimed.kind != KIND_MUTE_USER
-            and self._client_getter(claimed.self_id) is None
-        ):
+        # M-7：在线检查只应拦住真正需要调协议端的动作。mute_user 提议全程走
+        # force_mute，从不需要 client；leave_group 的 execute(row, False) 是纯
+        # 本地 no-op（"拒绝 = 什么都不做"），只有 approve 才会真的调 leave_groups，
+        # 因此 reject/block 不该被在线检查一视同仁地挡住——否则账号掉线期间
+        # 管理员连清空待审队列都做不到，冷却机制也无从起算。
+        needs_client = claimed.kind in REQUEST_KINDS or (
+            claimed.kind == KIND_LEAVE_GROUP and action == "approve"
+        )
+        if needs_client and self._client_getter(claimed.self_id) is None:
             await self._store.finalize_request(request_id, "pending", "", now=now)
             return f"账号 {claimed.self_id} 当前不在线，审批 #{request_id} 已放回待审，稍后再试。"
         error = await self._call_set_request(claimed, action == "approve", reason)

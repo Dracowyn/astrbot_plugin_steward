@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from core.mute import (
@@ -290,6 +291,43 @@ async def test_force_mute_bypasses_rate_limit(store: Store, make_mute_service):
     row = await store.get_active_mute("10002")
     assert row is not None
     assert row.created_by == "approval:5"
+
+
+# ---------------- 并发（M-6：check-then-act 竞态） ----------------
+
+
+async def test_concurrent_terminate_same_user_creates_only_one_active_mute(
+    store: Store, make_mute_service, fake_notifier
+):
+    """M-6：_try_refresh（读"是否已 active"）与 _create_mute（写入）之间跨了多个
+    await；两个并发请求（同一用户在群聊与私聊几乎同时触发终止）曾经可以都判定
+    "无 active" 并各插一行，导致双倍扣配额、双倍通知。加锁后应串行化为
+    "先到者创建、后到者幂等刷新"。"""
+    svc = make_mute_service()
+    await asyncio.gather(
+        svc.terminate("10001", "1h", "辱骂1", self_id=SELF_ID, platform_id=PLATFORM_ID, now=NOW),
+        svc.terminate("10001", "1h", "辱骂2", self_id=SELF_ID, platform_id=PLATFORM_ID, now=NOW),
+    )
+    rows = await store.list_mutes()
+    assert len(rows) == 1  # 而非两条 active 行
+    audits = [a.action for a in await store.list_audit()]
+    assert audits.count("auto_mute") == 1  # 只扣一次熔断配额
+    assert audits.count("mute_refresh") == 1  # 后到者走幂等刷新分支
+    assert len(fake_notifier.sent) == 1  # 只通知一次管理员
+
+
+async def test_concurrent_terminate_and_force_mute_same_user_no_duplicate(
+    store: Store, make_mute_service
+):
+    """并发场景不止 LLM 路径内部——terminate()（LLM 触发）与 force_mute()
+    （提议批准/WebUI 手动下发）也可能几乎同时命中同一用户，同样必须互斥。"""
+    svc = make_mute_service()
+    await asyncio.gather(
+        svc.terminate("20002", "1h", "r1", self_id=SELF_ID, platform_id=PLATFORM_ID, now=NOW),
+        svc.force_mute("20002", "1h", "r2", operator="approval:1", now=NOW),
+    )
+    rows = await store.list_mutes()
+    assert len(rows) == 1
 
 
 # ---------------- inform 与拦截 ----------------

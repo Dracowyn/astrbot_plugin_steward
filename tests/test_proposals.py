@@ -7,8 +7,9 @@ import json
 from core import texts
 from core.approval import KIND_LEAVE_GROUP, KIND_MUTE_USER
 from core.config import StewardConfig
-from core.mute import DISABLED_TEXT
+from core.mute import DISABLED_TEXT, PROTECTED_TEXT
 from core.proposals import (
+    AUDIT_EXECUTE,
     AUDIT_LEAVE_PROPOSAL,
     MUTE_MISSING_TEXT,
     PROTECTED_GROUP_TEXT,
@@ -386,6 +387,56 @@ async def test_execute_mute_user_without_mute_service_returns_error(store: Store
     result = await svc.execute(row, True)
 
     assert result == MUTE_MISSING_TEXT
+
+
+async def test_execute_mute_respects_force_mute_protected_result(store: Store) -> None:
+    """M-2：force_mute 命中防自锁时返回 PROTECTED_TEXT，_execute_mute 必须把它
+    当失败传回——否则 decide() 会落 approved 并回执"已同意"，但 mutes 表其实
+    没有新行，管理员会被误导。"""
+    mute = FakeMute()
+    mute.result = PROTECTED_TEXT
+    svc, _, _, _ = _make_service(store)
+    svc.mute = mute
+    payload = json.dumps({"tier": "24h", "reason": "持续骚扰"})
+    row = await _insert_row(store, kind=KIND_MUTE_USER, user_id="30003", payload=payload)
+
+    result = await svc.execute(row, True)
+
+    assert result == PROTECTED_TEXT
+    assert len(mute.force_mute_calls) == 1  # 仍然调用了 force_mute（只是结果不算成功）
+    logs = await store.list_audit(action=AUDIT_EXECUTE)
+    assert logs == []  # 失败路径不写"已执行"审计（避免与失败回执矛盾）
+
+
+async def test_execute_mute_success_result_still_writes_audit(store: Store) -> None:
+    """回归：force_mute 正常成功（含幂等刷新）时行为不变，仍返回 None 并写审计。"""
+    mute = FakeMute()
+    svc, _, _, _ = _make_service(store)
+    svc.mute = mute
+    payload = json.dumps({"tier": "24h", "reason": "持续骚扰"})
+    row = await _insert_row(store, kind=KIND_MUTE_USER, user_id="30003", payload=payload)
+
+    result = await svc.execute(row, True)
+
+    assert result is None
+    logs = await store.list_audit(action=AUDIT_EXECUTE)
+    assert len(logs) == 1
+
+
+async def test_execute_leave_rechecks_protected_group_at_execution_time(store: Store) -> None:
+    """M-3：manage_group 的防自锁只在提议创建时做过一次；管理员事后把 manage_group
+    改指到这个群、再批准这条旧提议时，执行点必须再复查一次，与 force_mute 的执行
+    点复查对等，否则审批群可能被"隔代"退掉。"""
+    roster = FakeRoster()
+    tos = FakeTos()
+    svc, _, _, _ = _make_service(store, protected=("100",), roster=roster, tos=tos)
+    row = await _insert_row(store, kind=KIND_LEAVE_GROUP, group_id="100", self_id="111")
+
+    result = await svc.execute(row, True)
+
+    assert result == PROTECTED_GROUP_TEXT
+    assert roster.calls == []  # 从未调用退群 API
+    assert tos.mark_left_calls == []
 
 
 async def test_execute_unknown_kind_returns_error(store: Store) -> None:

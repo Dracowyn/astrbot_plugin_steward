@@ -19,7 +19,7 @@ from typing import Any
 
 from . import texts
 from .approval import KIND_LEAVE_GROUP, KIND_MUTE_USER
-from .mute import DISABLED_TEXT, SUMMARY_LIMIT
+from .mute import DISABLED_TEXT, PROTECTED_TEXT, SUMMARY_LIMIT
 from .store import RequestRow, Store
 
 logger = logging.getLogger(__name__)
@@ -226,6 +226,11 @@ class ProposalService:
 
     async def _execute_leave(self, row: RequestRow) -> str | None:
         gid = str(row.group_id or "")
+        # M-3：manage_group 的防自锁只在提议创建时查过一次（propose_leave_group），
+        # 批准之间管理员可能把 manage_group 改指到本群——执行点必须再复查一次，
+        # 与 force_mute 的执行点复查对等，否则审批群可被"隔代"退掉。
+        if self._is_protected_group(gid):
+            return PROTECTED_GROUP_TEXT
         result = await self._roster.leave_groups(row.self_id, [gid])
         if result.failed:
             return f"退群失败：{result.summary_text()}"
@@ -244,13 +249,18 @@ class ProposalService:
             logger.error("ProposalService.mute 未注入：request_id=%s", row.id)
             return MUTE_MISSING_TEXT
         payload = self._load_payload(row)
-        await self.mute.force_mute(
+        result = await self.mute.force_mute(
             row.user_id,
             str(payload.get("tier", "")),
             str(payload.get("reason", "")),
             trigger_summary=str(payload.get("trigger_summary", "")),
             operator=f"approval:{row.id}",
         )
+        # M-2：force_mute 有返回语义（受保护身份 = 拒绝执行），不能一律当成功
+        # 丢弃——否则 decide() 会落 approved 并回执"已同意"，但 mutes 表其实
+        # 没有新行，管理员会被误导以为屏蔽已生效。
+        if result in (PROTECTED_TEXT, DISABLED_TEXT):
+            return result
         await self._audit(
             AUDIT_EXECUTE, f"user:{row.user_id}",
             {"request_id": row.id, "kind": row.kind}, self._now(None),
