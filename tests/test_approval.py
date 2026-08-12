@@ -12,6 +12,7 @@ from core.approval import (
     auto_decide,
     can_review,
     parse_decide_command,
+    update_approvers,
 )
 from core.config import StewardConfig
 from core.events import FriendRequestEvent, GroupInviteEvent
@@ -429,3 +430,22 @@ async def test_expire_stale(store) -> None:
     now["t"] += 73 * 3600
     assert await svc.expire_stale() == 1  # §7.2 后台任务入口
     assert await store.list_requests(status="pending") == []
+
+
+# ---------------- update_approvers（Task 6 指令支撑） ----------------
+
+
+def test_update_approvers() -> None:
+    lst, msg = update_approvers([], "add", "10001")
+    assert lst == ["10001"] and "已添加" in msg
+    lst2, msg2 = update_approvers(lst, "add", "10001")
+    assert lst2 == ["10001"] and "已是" in msg2
+    lst3, msg3 = update_approvers([10001, "10002"], "remove", "10001")
+    assert lst3 == ["10002"] and "已移除" in msg3
+    _, msg4 = update_approvers([], "remove", "10001")
+    assert "不是审批员" in msg4
+    _, msg5 = update_approvers([], "add", "abc")
+    assert "数字" in msg5
+    original = ["10001"]
+    update_approvers(original, "add", "10002")
+    assert original == ["10001"]  # 不修改入参（不可变约定）

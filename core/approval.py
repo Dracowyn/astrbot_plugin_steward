@@ -94,6 +94,22 @@ def can_review(sender_id: str, approvers: Sequence[str | int], is_admin: bool) -
     return is_admin or str(sender_id) in {str(a) for a in approvers}
 
 
+def update_approvers(
+    current: Sequence[str | int], op: str, user_id: str
+) -> tuple[list[str], str]:
+    """加/减审批员纯逻辑：返回（新列表, 人可读结果），不修改入参（不可变约定）。"""
+    normalized = [str(a) for a in current]
+    if not user_id.isdigit():
+        return normalized, "QQ 号必须为数字。"
+    if op == "add":
+        if user_id in normalized:
+            return normalized, f"{user_id} 已是审批员。"
+        return [*normalized, user_id], f"已添加审批员 {user_id}。"
+    if user_id not in normalized:
+        return normalized, f"{user_id} 不是审批员。"
+    return [a for a in normalized if a != user_id], f"已移除审批员 {user_id}。"
+
+
 class ApprovalService:
     """审批执行服务：入队/通知/自动执行/人工裁决（DESIGN §7）。"""
 
