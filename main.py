@@ -22,9 +22,10 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 
-from .core import texts
+from .core import llm_tools, texts
 from .core.accounts import AccountRegistry
 from .core.approval import (
+    KIND_TEXTS,
     ApprovalService,
     can_review,
     parse_decide_command,
@@ -50,6 +51,7 @@ from .core.tos import (
     extract_post_type,
     is_approver_command,
 )
+from .core.webapi import WebApi
 
 RAW_DISPATCHER_PRIORITY = 20000
 """Plan 2 原始事件分流器优先级（DESIGN §4.1 第 1 条）；沿用 Plan 2 的值，仅更名
@@ -71,6 +73,9 @@ APPROVER_COMMAND_NAMES = ("待审", "审批")
 
 TOS_STATUS_CHOICES = (STATUS_PENDING, STATUS_AGREED, STATUS_EXEMPT, STATUS_LEFT)
 """`条款状态` 指令可选的筛选值。"""
+
+ROUTE_PREFIX = "/astrbot_plugin_steward"
+"""WebUI 后端路由统一前缀（DESIGN §12.2，Plan 5）。"""
 
 NoticeHandler = Callable[[NoticeEvent, AstrMessageEvent], Awaitable[None]]
 
@@ -153,6 +158,9 @@ class Steward(Star):
         self._notice_handler = self._on_notice
         self._run_startup_checks()
         self._spawn(self._scheduler_loop(), "scheduler")
+        # ---- Plan 5：WebUI 路由装配 ----
+        self.webapi = WebApi(self)
+        self._register_web_api()
 
     async def terminate(self) -> None:
         """插件禁用/重载：停 ToS/风控域与后台任务、冲刷通知缓冲，最后关库。"""
@@ -823,3 +831,286 @@ class Steward(Star):
         回复/降级/审计留痕均由 InspectService 内部完成，本指令只做参数转发。
         """
         await self.inspector.inspect_to_event(event, group_id, count)
+
+    # ---------------- WebUI 路由装配（DESIGN §12.2，Plan 5） ----------------
+
+    def _register_web_api(self) -> None:
+        """注册 WebUI 后端路由（DESIGN §12.2，路由前缀 ROUTE_PREFIX）。"""
+        api = self.webapi
+        routes = [
+            ("/summary", api.get_summary, ["GET"], "概览统计"),
+            ("/tos", api.get_tos, ["GET"], "条款状态列表"),
+            ("/requests", api.get_requests, ["GET"], "审批队列"),
+            ("/blacklist", api.get_blacklist, ["GET"], "黑名单列表"),
+            ("/logs", api.get_logs, ["GET"], "审计日志"),
+            ("/groups", api.get_groups, ["GET"], "群列表（实时）"),
+            ("/friends", api.get_friends, ["GET"], "好友列表（实时）"),
+            ("/tos/set", api.post_tos_set, ["POST"], "条款状态覆盖"),
+            ("/requests/decide", api.post_requests_decide, ["POST"], "审批裁决"),
+            ("/blacklist/add", api.post_blacklist_add, ["POST"], "拉黑"),
+            ("/blacklist/remove", api.post_blacklist_remove, ["POST"], "解除拉黑"),
+            ("/groups/leave", api.post_groups_leave, ["POST"], "批量退群"),
+            ("/friends/delete", api.post_friends_delete, ["POST"], "批量删好友"),
+        ]
+        for suffix, handler, methods, desc in routes:
+            self.context.register_web_api(f"{ROUTE_PREFIX}{suffix}", handler, methods, desc)
+
+    def _llm_guard(self, event: AstrMessageEvent) -> str | None:
+        """11 个 LLM 工具共用的前两行硬校验（DESIGN §11：is_admin + aiocqhttp 平台）。"""
+        return llm_tools.check_access(event.is_admin(), event.get_platform_name())
+
+    # ---------------- LLM 工具：查询类（DESIGN §11） ----------------
+    #
+    # 必须物理定义在本类体内，不能搬去 core/llm_tools.py：AstrBot 加载器按
+    # `handler.__module__ == 插件主模块路径` 判断一个 @filter.llm_tool 是否属于
+    # 本插件并据此 functools.partial 绑定 self（star_manager.py 加载阶段实读确
+    # 认，见本 Task 对应计划 Architecture 一节）。__module__ 由 def 语句所在模
+    # 块决定，写在 core/ 里绑定必然失效。方法体本身只做两行权限校验 + 转调
+    # core/llm_tools.py 纯函数与既有域服务，业务逻辑不下沉到这里（"薄壳"）。
+
+    @filter.llm_tool(name="steward_list_groups")
+    async def steward_list_groups(self, event: AstrMessageEvent, page: int = 1) -> str:
+        """列出 Bot 当前账号已加入的全部 QQ 群（含群号/群名/人数）。
+
+        Args:
+            page(number): 页码，从 1 开始，默认第 1 页。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        self_id = str(event.get_self_id())
+        try:
+            groups = await self.roster.list_groups(self_id)
+        except RosterError as exc:
+            return str(exc)
+        return llm_tools.wrap_untrusted(self.roster.format_groups_text(groups, int(page)))
+
+    @filter.llm_tool(name="steward_list_friends")
+    async def steward_list_friends(self, event: AstrMessageEvent, page: int = 1) -> str:
+        """列出 Bot 当前账号的全部 QQ 好友（含 QQ 号/昵称/备注）。
+
+        Args:
+            page(number): 页码，从 1 开始，默认第 1 页。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        self_id = str(event.get_self_id())
+        try:
+            friends = await self.roster.list_friends(self_id)
+        except RosterError as exc:
+            return str(exc)
+        return llm_tools.wrap_untrusted(self.roster.format_friends_text(friends, int(page)))
+
+    @filter.llm_tool(name="steward_list_pending_requests")
+    async def steward_list_pending_requests(self, event: AstrMessageEvent, page: int = 1) -> str:
+        """列出当前待人工审批的好友申请与群邀请（编号/昵称/群/验证信息）。
+
+        Args:
+            page(number): 页码，从 1 开始，默认第 1 页。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        text = await self.approval.list_pending_text(int(page))
+        return llm_tools.wrap_untrusted(text)
+
+    @filter.llm_tool(name="steward_get_tos_status")
+    async def steward_get_tos_status(self, event: AstrMessageEvent, group_id: str = "") -> str:
+        """查询群的服务条款（ToS）同意状态；group_id 留空则返回本账号全部群组的状态汇总。
+
+        Args:
+            group_id(string): 群号，留空查询全部群的状态汇总。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        self_id = str(event.get_self_id())
+        rows = await self.tos.list_status(self_id)
+        text = llm_tools.build_tos_status_text(rows, group_id.strip() or None)
+        return llm_tools.wrap_untrusted(text)
+
+    @filter.llm_tool(name="steward_list_blacklist")
+    async def steward_list_blacklist(self, event: AstrMessageEvent, page: int = 1) -> str:
+        """列出黑名单（群 + 用户，黑名单为全局语义，跨账号生效）。
+
+        Args:
+            page(number): 页码，从 1 开始，默认第 1 页。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        rows = await self.store.list_black()
+        text = format_blacklist_text(rows, int(page), self.cfg.output.page_size)
+        return llm_tools.wrap_untrusted(text)
+
+    # ---------------- LLM 工具：操作类（均经 confirm_action 二次确认） ----------------
+
+    @filter.llm_tool(name="steward_leave_group")
+    async def steward_leave_group(self, event: AstrMessageEvent, group_id: str) -> str:
+        """退出指定 QQ 群，需要管理员二次确认后才会执行。
+
+        Args:
+            group_id(string): 要退出的群号。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        group_id = group_id.strip()
+        self_id = str(event.get_self_id())
+        group_name = (await self._group_names(self_id)).get(group_id, "")
+        prompt = llm_tools.build_leave_group_confirm_text(group_id, group_name)
+        try:
+            confirmed = await confirm_action(event, prompt)
+        except ConfirmBusyError:
+            return llm_tools.CONFIRM_BUSY_TEXT
+        if not confirmed:
+            return "已取消。"
+        result = await self.roster.leave_groups(self_id, [group_id])
+        operator = str(event.get_sender_id())
+        await self.store.add_audit("leave_group", group_id, result.summary_text(), operator, "llm")
+        return result.summary_text()
+
+    @filter.llm_tool(name="steward_delete_friend")
+    async def steward_delete_friend(self, event: AstrMessageEvent, user_id: str) -> str:
+        """删除指定 QQ 好友，需要管理员二次确认后才会执行。
+
+        Args:
+            user_id(string): 要删除好友的 QQ 号。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        user_id = user_id.strip()
+        self_id = str(event.get_self_id())
+        nickname = ""
+        try:
+            friends = await self.roster.list_friends(self_id)
+            match = next((f for f in friends if f["user_id"] == user_id), None)
+            if match is not None:
+                nickname = match.get("remark") or match.get("nickname") or ""
+        except RosterError:
+            pass
+        prompt = llm_tools.build_delete_friend_confirm_text(user_id, nickname)
+        try:
+            confirmed = await confirm_action(event, prompt)
+        except ConfirmBusyError:
+            return llm_tools.CONFIRM_BUSY_TEXT
+        if not confirmed:
+            return "已取消。"
+        result = await self.roster.delete_friends(self_id, [user_id])
+        operator = str(event.get_sender_id())
+        await self.store.add_audit("delete_friend", user_id, result.summary_text(), operator, "llm")
+        return result.summary_text()
+
+    @filter.llm_tool(name="steward_block_group")
+    async def steward_block_group(
+        self, event: AstrMessageEvent, group_id: str, reason: str = ""
+    ) -> str:
+        """将指定 QQ 群拉入黑名单，需要管理员二次确认；命中后 Bot 会自动退出该群。
+
+        Args:
+            group_id(string): 要拉黑的群号。
+            reason(string): 拉黑原因，可留空。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        group_id = group_id.strip()
+        self_id = str(event.get_self_id())
+        group_name = (await self._group_names(self_id)).get(group_id, "")
+        prompt = llm_tools.build_block_group_confirm_text(group_id, group_name, reason)
+        try:
+            confirmed = await confirm_action(event, prompt)
+        except ConfirmBusyError:
+            return llm_tools.CONFIRM_BUSY_TEXT
+        if not confirmed:
+            return "已取消。"
+        operator = str(event.get_sender_id())
+        return await self.blacklist.block_group(group_id, reason, operator, "llm")
+
+    @filter.llm_tool(name="steward_block_user")
+    async def steward_block_user(
+        self, event: AstrMessageEvent, user_id: str, reason: str = ""
+    ) -> str:
+        """将指定 QQ 用户拉入黑名单，需要管理员二次确认；审批员与 Bot 管理员不可被拉黑。
+
+        Args:
+            user_id(string): 要拉黑的 QQ 号。
+            reason(string): 拉黑原因，可留空。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        user_id = user_id.strip()
+        if self.blacklist.is_protected_user(user_id):
+            return f"{user_id} 是审批员或 Bot 管理员，禁止拉黑。"
+        self_id = str(event.get_self_id())
+        nickname = ""
+        try:
+            friends = await self.roster.list_friends(self_id)
+            match = next((f for f in friends if f["user_id"] == user_id), None)
+            if match is not None:
+                nickname = match.get("remark") or match.get("nickname") or ""
+        except RosterError:
+            pass
+        prompt = llm_tools.build_block_user_confirm_text(user_id, nickname, reason)
+        try:
+            confirmed = await confirm_action(event, prompt)
+        except ConfirmBusyError:
+            return llm_tools.CONFIRM_BUSY_TEXT
+        if not confirmed:
+            return "已取消。"
+        operator = str(event.get_sender_id())
+        return await self.blacklist.block_user(user_id, reason, operator, "llm")
+
+    @filter.llm_tool(name="steward_unblock")
+    async def steward_unblock(
+        self, event: AstrMessageEvent, target_type: str, target_id: str
+    ) -> str:
+        """将群或用户从黑名单移除，需要管理员二次确认；仅移除名单记录，不自动恢复群/好友关系。
+
+        Args:
+            target_type(string): 取值 group 或 user。
+            target_id(string): 群号或 QQ 号。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        target_type = target_type.strip().lower()
+        target_id = target_id.strip()
+        if target_type not in ("group", "user"):
+            return "target_type 必须是 group 或 user。"
+        prompt = llm_tools.build_unblock_confirm_text(target_type, target_id)
+        try:
+            confirmed = await confirm_action(event, prompt)
+        except ConfirmBusyError:
+            return llm_tools.CONFIRM_BUSY_TEXT
+        if not confirmed:
+            return "已取消。"
+        operator = str(event.get_sender_id())
+        removed = await self.blacklist.unblock(target_type, target_id, operator, "llm")
+        return "已解除拉黑。" if removed else "该目标不在黑名单中。"
+
+    @filter.llm_tool(name="steward_decide_request")
+    async def steward_decide_request(
+        self, event: AstrMessageEvent, request_id: int, action: str, reason: str = ""
+    ) -> str:
+        """审批一条待处理的好友申请或群邀请。同意（approve）需管理员二次确认，
+        拒绝（reject）与拉黑（block）直接执行。
+
+        Args:
+            request_id(number): 待审申请编号（由 steward_list_pending_requests 提供）。
+            action(string): 取值 approve、reject 或 block。
+            reason(string): 处理理由，可留空。
+        """
+        if (denial := self._llm_guard(event)) is not None:
+            return denial
+        normalized = llm_tools.normalize_decide_action(action)
+        if normalized is None:
+            return "action 必须是 approve、reject 或 block。"
+        operator = str(event.get_sender_id())
+        if normalized == "approve":
+            row = await self.store.get_request(int(request_id))
+            if row is None:
+                return f"未找到编号为 {request_id} 的申请。"
+            prompt = llm_tools.build_decide_confirm_text(
+                row.id, KIND_TEXTS.get(row.kind, row.kind), row.nickname, row.group_name
+            )
+            try:
+                confirmed = await confirm_action(event, prompt)
+            except ConfirmBusyError:
+                return llm_tools.CONFIRM_BUSY_TEXT
+            if not confirmed:
+                return "已取消。"
+        return await self.approval.decide(int(request_id), normalized, operator, "llm", reason)
