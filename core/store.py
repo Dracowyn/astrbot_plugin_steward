@@ -420,3 +420,124 @@ class Store:
         )
         rows = await cursor.fetchall()
         return [_tos_row(r) for r in rows]
+
+    # ---------------- requests ----------------
+
+    async def _expire_same_source_pending(
+        self, kind: str, user_id: str, group_id: str | None, self_id: str
+    ) -> None:
+        """同源 (kind, user_id, group_id, self_id) 的旧 pending 行置 expired。
+
+        新申请携带新 flag，旧 flag 已作废（DESIGN §7.1 去重）。
+        """
+        await self.db.execute(
+            "UPDATE requests SET status = 'expired' "
+            "WHERE status = 'pending' AND kind = ? AND user_id = ? "
+            "AND COALESCE(group_id, '') = COALESCE(?, '') AND self_id = ?",
+            (kind, user_id, group_id, self_id),
+        )
+
+    async def insert_request(
+        self,
+        *,
+        kind: str,
+        flag: str,
+        user_id: str,
+        nickname: str,
+        group_id: str | None,
+        group_name: str,
+        comment: str,
+        self_id: str,
+        platform_id: str,
+        expires_at: int,
+        now: int | None = None,
+    ) -> int:
+        """插入新申请，返回审批编号；先把同源旧 pending 置 expired。
+
+        注意：文本字段（nickname/group_name/comment）**必须由调用方先经
+        texts.truncate_untrusted 截断净化后再入库**（store 层不重复清洗）。
+        """
+        ts = _now_or(now)
+        await self._expire_same_source_pending(kind, user_id, group_id, self_id)
+        cursor = await self.db.execute(
+            """
+            INSERT INTO requests (
+              kind, flag, user_id, nickname, group_id, group_name, comment,
+              status, decided_by, decided_at, reason, expires_at, self_id,
+              platform_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '', ?, ?, ?, ?)
+            """,
+            (kind, flag, user_id, nickname, group_id, group_name, comment,
+             expires_at, self_id, platform_id, ts),
+        )
+        await self.db.commit()
+        if cursor.lastrowid is None:
+            raise RuntimeError("INSERT requests 未返回 rowid")
+        return cursor.lastrowid
+
+    async def get_request(self, request_id: int) -> RequestRow | None:
+        cursor = await self.db.execute(
+            "SELECT * FROM requests WHERE id = ?", (request_id,)
+        )
+        row = await cursor.fetchone()
+        return _request_row(row) if row else None
+
+    async def cas_claim_request(
+        self, request_id: int, decided_by: str, *, now: int | None = None
+    ) -> RequestRow | None:
+        """CAS 认领（DESIGN §4.3）：pending → processing；抢不到返回 None。"""
+        ts = _now_or(now)
+        cursor = await self.db.execute(
+            "UPDATE requests SET status = 'processing', decided_by = ?, decided_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (decided_by, ts, request_id),
+        )
+        await self.db.commit()
+        if cursor.rowcount == 0:
+            return None
+        return await self.get_request(request_id)
+
+    async def finalize_request(
+        self, request_id: int, status: str, reason: str, *, now: int | None = None
+    ) -> None:
+        """落终态（approved/rejected/blocked/failed）或回滚为 pending。"""
+        ts = _now_or(now)
+        await self.db.execute(
+            "UPDATE requests SET status = ?, reason = ?, decided_at = ? WHERE id = ?",
+            (status, reason, ts, request_id),
+        )
+        await self.db.commit()
+
+    async def list_requests(
+        self,
+        status: str | None = None,
+        kind: str | None = None,
+        page: int = 1,
+        page_size: int = 30,
+    ) -> list[RequestRow]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        offset = max(page - 1, 0) * page_size
+        params.extend([page_size, offset])
+        cursor = await self.db.execute(
+            f"SELECT * FROM requests{where} ORDER BY id DESC LIMIT ? OFFSET ?", params
+        )
+        rows = await cursor.fetchall()
+        return [_request_row(r) for r in rows]
+
+    async def expire_stale_requests(self, now: int) -> int:
+        """把已过 expires_at 的 pending 批量置 expired，返回影响行数（§7.2 后台任务）。"""
+        cursor = await self.db.execute(
+            "UPDATE requests SET status = 'expired' "
+            "WHERE status = 'pending' AND expires_at < ?",
+            (now,),
+        )
+        await self.db.commit()
+        return cursor.rowcount

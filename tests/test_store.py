@@ -106,3 +106,87 @@ async def test_list_tos_filters(store: Store) -> None:
     assert len(await store.list_tos(self_id="bot1")) == 2
     assert [r.group_id for r in await store.list_tos(status="pending")] == ["g1", "g3"]
     assert [r.group_id for r in await store.list_tos(self_id="bot2", status="pending")] == ["g3"]
+
+
+# ---------------- requests ----------------
+
+
+def _req_kwargs(**overrides: object) -> dict:
+    base: dict = dict(
+        kind="friend",
+        flag="flag-1",
+        user_id="u1",
+        nickname="申请人",
+        group_id=None,
+        group_name="",
+        comment="你好",
+        self_id="bot1",
+        platform_id="aiocqhttp",
+        expires_at=1000,
+        now=100,
+    )
+    base.update(overrides)
+    return base
+
+
+async def test_insert_request_expires_same_source_pending(store: Store) -> None:
+    first = await store.insert_request(**_req_kwargs(flag="flag-1"))
+    second = await store.insert_request(**_req_kwargs(flag="flag-2", now=200))
+    assert second == first + 1
+    old = await store.get_request(first)
+    new = await store.get_request(second)
+    assert old is not None and old.status == "expired"  # 旧 flag 已作废（DESIGN §7.1）
+    assert new is not None and new.status == "pending"
+
+
+async def test_insert_request_different_source_untouched(store: Store) -> None:
+    a = await store.insert_request(**_req_kwargs(user_id="u1"))
+    b = await store.insert_request(**_req_kwargs(user_id="u2", flag="flag-2"))
+    row_a = await store.get_request(a)
+    row_b = await store.get_request(b)
+    assert row_a is not None and row_a.status == "pending"
+    assert row_b is not None and row_b.status == "pending"
+
+
+async def test_cas_claim_request_single_winner(store: Store) -> None:
+    rid = await store.insert_request(**_req_kwargs())
+    claimed = await store.cas_claim_request(rid, "10001", now=150)
+    assert claimed is not None
+    assert claimed.status == "processing"
+    assert claimed.decided_by == "10001"
+    assert claimed.flag == "flag-1"  # 执行审批 API 需要 flag 与行内 self_id
+    assert claimed.self_id == "bot1"
+    # 双审批员认领同一编号：后到者拿 None（DESIGN §4.3 / §15 并发用例）
+    assert await store.cas_claim_request(rid, "10002") is None
+
+
+async def test_finalize_request(store: Store) -> None:
+    rid = await store.insert_request(**_req_kwargs())
+    await store.cas_claim_request(rid, "10001")
+    await store.finalize_request(rid, "approved", "看着不错", now=300)
+    row = await store.get_request(rid)
+    assert row is not None
+    assert row.status == "approved"
+    assert row.reason == "看着不错"
+    assert row.decided_at == 300
+
+
+async def test_list_requests_filter_and_pagination(store: Store) -> None:
+    for i in range(5):
+        await store.insert_request(**_req_kwargs(user_id=f"u{i}", flag=f"f{i}"))
+    page1 = await store.list_requests(status="pending", page=1, page_size=2)
+    page2 = await store.list_requests(status="pending", page=2, page_size=2)
+    assert [r.user_id for r in page1] == ["u4", "u3"]  # 新 → 旧
+    assert [r.user_id for r in page2] == ["u2", "u1"]
+    assert await store.list_requests(kind="group_invite") == []
+
+
+async def test_expire_stale_requests(store: Store) -> None:
+    a = await store.insert_request(**_req_kwargs(expires_at=1000))
+    b = await store.insert_request(**_req_kwargs(user_id="u2", flag="f2", expires_at=5000))
+    changed = await store.expire_stale_requests(now=2000)
+    assert changed == 1
+    row_a = await store.get_request(a)
+    row_b = await store.get_request(b)
+    assert row_a is not None and row_a.status == "expired"
+    assert row_b is not None and row_b.status == "pending"
