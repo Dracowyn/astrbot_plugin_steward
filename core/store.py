@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,10 @@ FINAL_REQUEST_STATUSES: tuple[str, ...] = (
     "expired",
     "failed",
 )
+
+MUTE_ACTIVE = "active"
+MUTE_REVOKED = "revoked"
+MUTE_EXPIRED = "expired"
 
 _SCHEMA_V1 = """
 CREATE TABLE meta (              -- 键值杂项：bootstrapped:<self_id>、账号注册表等
@@ -102,9 +107,32 @@ CREATE INDEX idx_audit_created ON audit_log (created_at);
 CREATE INDEX idx_audit_action  ON audit_log (action);
 """
 
+_SCHEMA_V2 = """
+CREATE TABLE mutes (                   -- 自主屏蔽（全局语义，跨 self_id；DESIGN §17.4）
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id         TEXT NOT NULL,
+  tier            TEXT NOT NULL,       -- 档位标签（如 24h），审计与文案展示用
+  until_ts        INTEGER NOT NULL,    -- 解除时间戳
+  reason          TEXT DEFAULT '',     -- LLM 给出的理由（入库前截断净化）
+  trigger_summary TEXT DEFAULT '',     -- 触发摘要（入库前截断净化）
+  status          TEXT NOT NULL,       -- active / revoked / expired
+  informed        INTEGER DEFAULT 0,   -- 是否已向被屏蔽者发过一次性告知
+  created_at      INTEGER NOT NULL,
+  created_by      TEXT NOT NULL,       -- 'auto' / 'approval:<编号>' / 'webui:<用户名>'
+  revoked_by      TEXT,
+  revoked_at      INTEGER
+);
+CREATE INDEX idx_mutes_user    ON mutes (user_id, status);
+CREATE INDEX idx_mutes_expire  ON mutes (status, until_ts);
+CREATE INDEX idx_mutes_created ON mutes (created_at);
+
+-- 提议载荷（leave_group / mute_user 的结构化参数，DESIGN §17.6）
+ALTER TABLE requests ADD COLUMN payload TEXT DEFAULT '';
+"""
+
 # 迁移框架：_MIGRATIONS[i] 把 user_version=i 升到 i+1。
 # 后续 schema 变更 = 追加一段 SQL 脚本，禁止修改已发布的历史段。
-_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1,)
+_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1, _SCHEMA_V2)
 
 
 @dataclass(frozen=True)
@@ -142,6 +170,23 @@ class RequestRow:
     self_id: str
     platform_id: str
     created_at: int
+    payload: str = ""
+
+
+@dataclass(frozen=True)
+class MuteRow:
+    id: int
+    user_id: str
+    tier: str
+    until_ts: int
+    reason: str
+    trigger_summary: str
+    status: str
+    informed: int
+    created_at: int
+    created_by: str
+    revoked_by: str | None
+    revoked_at: int | None
 
 
 @dataclass(frozen=True)
@@ -212,6 +257,24 @@ def _request_row(row: aiosqlite.Row) -> RequestRow:
         self_id=row["self_id"],
         platform_id=row["platform_id"],
         created_at=row["created_at"],
+        payload=row["payload"] or "",
+    )
+
+
+def _mute_row(row: aiosqlite.Row) -> MuteRow:
+    return MuteRow(
+        id=row["id"],
+        user_id=row["user_id"],
+        tier=row["tier"],
+        until_ts=row["until_ts"],
+        reason=row["reason"],
+        trigger_summary=row["trigger_summary"],
+        status=row["status"],
+        informed=row["informed"],
+        created_at=row["created_at"],
+        created_by=row["created_by"],
+        revoked_by=row["revoked_by"],
+        revoked_at=row["revoked_at"],
     )
 
 
@@ -450,12 +513,14 @@ class Store:
         self_id: str,
         platform_id: str,
         expires_at: int,
+        payload: str = "",
         now: int | None = None,
     ) -> int:
         """插入新申请，返回审批编号；先把同源旧 pending 置 expired。
 
         注意：文本字段（nickname/group_name/comment）**必须由调用方先经
         texts.truncate_untrusted 截断净化后再入库**（store 层不重复清洗）。
+        payload 为结构化提议参数（JSON 字符串），DESIGN §17.6。
         """
         ts = _now_or(now)
         await self._expire_same_source_pending(kind, user_id, group_id, self_id)
@@ -464,11 +529,11 @@ class Store:
             INSERT INTO requests (
               kind, flag, user_id, nickname, group_id, group_name, comment,
               status, decided_by, decided_at, reason, expires_at, self_id,
-              platform_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '', ?, ?, ?, ?)
+              platform_id, created_at, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '', ?, ?, ?, ?, ?)
             """,
             (kind, flag, user_id, nickname, group_id, group_name, comment,
-             expires_at, self_id, platform_id, ts),
+             expires_at, self_id, platform_id, ts, payload),
         )
         await self.db.commit()
         if cursor.lastrowid is None:
@@ -542,12 +607,144 @@ class Store:
         await self.db.commit()
         return cursor.rowcount
 
+    async def last_request(
+        self,
+        kind: str,
+        *,
+        group_id: str | None = None,
+        user_id: str | None = None,
+        self_id: str | None = None,
+        statuses: Sequence[str] = (),
+    ) -> RequestRow | None:
+        """按 kind + 目标 + 状态取最近一条申请（提议去重与冷却查询，DESIGN §17.6）。"""
+        clauses = ["kind = ?"]
+        params: list[Any] = [kind]
+        for column, value in (("group_id", group_id), ("user_id", user_id), ("self_id", self_id)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if statuses:
+            clauses.append(f"status IN ({', '.join('?' for _ in statuses)})")
+            params.extend(statuses)
+        cursor = await self.db.execute(
+            f"SELECT * FROM requests WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT 1",
+            params,
+        )
+        row = await cursor.fetchone()
+        return _request_row(row) if row else None
+
     async def count_user_rejections(self, user_id: str) -> int:
         """Plan 2 扩展：统计某用户被拒/被拉黑的申请数（DESIGN §7.1 可选熔断）。"""
         cursor = await self.db.execute(
             "SELECT COUNT(*) AS n FROM requests "
             "WHERE user_id = ? AND status IN ('rejected', 'blocked')",
             (user_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row["n"]) if row else 0
+
+    # ---------------- mutes（自主屏蔽，DESIGN §17.4） ----------------
+
+    async def insert_mute(
+        self,
+        *,
+        user_id: str,
+        tier: str,
+        until_ts: int,
+        reason: str,
+        trigger_summary: str,
+        created_by: str,
+        now: int | None = None,
+    ) -> int:
+        """新建 active 屏蔽，返回主键。
+
+        reason / trigger_summary 为 LLM 生成的用户可控文本，**必须由调用方先经
+        texts.truncate_untrusted 截断净化**（store 层不重复清洗，与 requests 同规）。
+        """
+        ts = _now_or(now)
+        cursor = await self.db.execute(
+            """
+            INSERT INTO mutes (
+              user_id, tier, until_ts, reason, trigger_summary, status,
+              informed, created_at, created_by, revoked_by, revoked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL)
+            """,
+            (user_id, tier, until_ts, reason, trigger_summary, MUTE_ACTIVE, ts, created_by),
+        )
+        await self.db.commit()
+        if cursor.lastrowid is None:
+            raise RuntimeError("INSERT mutes 未返回 rowid")
+        return cursor.lastrowid
+
+    async def get_active_mute(self, user_id: str) -> MuteRow | None:
+        """取该用户当前 active 屏蔽（多行时取 until_ts 最大者）。"""
+        cursor = await self.db.execute(
+            "SELECT * FROM mutes WHERE user_id = ? AND status = ? "
+            "ORDER BY until_ts DESC, id DESC LIMIT 1",
+            (str(user_id), MUTE_ACTIVE),
+        )
+        row = await cursor.fetchone()
+        return _mute_row(row) if row else None
+
+    async def cas_extend_mute(self, mute_id: int, until_ts: int) -> bool:
+        """幂等刷新：只延长不缩短（WHERE until_ts < ? 即 max(旧, 新)，DESIGN §17.4）。"""
+        cursor = await self.db.execute(
+            "UPDATE mutes SET until_ts = ? WHERE id = ? AND status = ? AND until_ts < ?",
+            (until_ts, mute_id, MUTE_ACTIVE, until_ts),
+        )
+        await self.db.commit()
+        return cursor.rowcount > 0
+
+    async def cas_mark_mute_informed(self, mute_id: int) -> bool:
+        """抢占一次性告知资格：并发下只有一个调用者返回 True（inform 只发一次）。"""
+        cursor = await self.db.execute(
+            "UPDATE mutes SET informed = 1 WHERE id = ? AND status = ? AND informed = 0",
+            (mute_id, MUTE_ACTIVE),
+        )
+        await self.db.commit()
+        return cursor.rowcount > 0
+
+    async def cas_revoke_mute(
+        self, user_id: str, operator: str, *, now: int | None = None
+    ) -> bool:
+        """撤销该用户的 active 屏蔽；无 active 行返回 False。"""
+        ts = _now_or(now)
+        cursor = await self.db.execute(
+            "UPDATE mutes SET status = ?, revoked_by = ?, revoked_at = ? "
+            "WHERE user_id = ? AND status = ?",
+            (MUTE_REVOKED, operator, ts, str(user_id), MUTE_ACTIVE),
+        )
+        await self.db.commit()
+        return cursor.rowcount > 0
+
+    async def expire_mutes(self, now: int) -> int:
+        """到期 CAS（DESIGN §17.5）：active 且 until_ts <= now → expired，返回行数。"""
+        cursor = await self.db.execute(
+            "UPDATE mutes SET status = ? WHERE status = ? AND until_ts <= ?",
+            (MUTE_EXPIRED, MUTE_ACTIVE, now),
+        )
+        await self.db.commit()
+        return cursor.rowcount
+
+    async def list_mutes(self, status: str | None = None) -> list[MuteRow]:
+        where = " WHERE status = ?" if status is not None else ""
+        params: list[Any] = [status] if status is not None else []
+        cursor = await self.db.execute(
+            f"SELECT * FROM mutes{where} ORDER BY until_ts DESC, id DESC", params
+        )
+        rows = await cursor.fetchall()
+        return [_mute_row(r) for r in rows]
+
+    async def count_mutes_since(
+        self, since_ts: int, *, created_by: str = "auto"
+    ) -> int:
+        """熔断窗口计数（DESIGN §17.5）：直接查 created_at，不引入新状态。
+
+        统计**创建**次数而非当前 active 数——撤销与到期都不应把配额还回去。
+        """
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS n FROM mutes WHERE created_at >= ? AND created_by = ?",
+            (since_ts, created_by),
         )
         row = await cursor.fetchone()
         return int(row["n"]) if row else 0

@@ -20,12 +20,12 @@ async def store(tmp_path: Path):
 async def test_open_creates_schema_and_sets_user_version(tmp_path: Path) -> None:
     s = Store()
     await s.open(tmp_path / "steward.db")
-    assert await s.user_version() == 1
+    assert await s.user_version() == 2
     await s.close()
     # 二次 open 幂等：迁移不重跑、不报"表已存在"
     s2 = Store()
     await s2.open(tmp_path / "steward.db")
-    assert await s2.user_version() == 1
+    assert await s2.user_version() == 2
     await s2.close()
 
 
