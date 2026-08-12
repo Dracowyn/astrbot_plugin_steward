@@ -94,3 +94,48 @@ def make_service(store: Store, fake_client: FakeClient, fake_notifier: FakeNotif
         return svc
 
     return _make
+
+
+@pytest.fixture
+def make_mute_service(store: Store, fake_notifier: FakeNotifier):
+    """MuteService 工厂：make_mute_service(cfg_dict=None, protected=(), clock=None)。"""
+
+    def _make(
+        cfg_dict: dict | None = None,
+        protected: tuple[str, ...] = (),
+        clock: Any = None,
+    ):
+        from core.mute import MuteService
+
+        cfg = StewardConfig(cfg_dict or {"autonomy": {"enabled": True}})
+        return MuteService(
+            store,
+            cfg,
+            fake_notifier,
+            lambda user_id: str(user_id) in {str(p) for p in protected},
+            clock=clock or (lambda: 1_700_000_000),
+        )
+
+    return _make
+
+
+class FakeProposals:
+    """ProposalService 替身：只记录降级提议调用（Task 5 落地后签名保持一致）。"""
+
+    def __init__(self, result: str = "已提交屏蔽提议 #1，等待管理员批准。") -> None:
+        self.mute_calls: list[dict] = []
+        self.leave_calls: list[dict] = []
+        self.result = result
+
+    async def propose_mute(self, **kwargs) -> str:
+        self.mute_calls.append(kwargs)
+        return self.result
+
+    async def propose_leave_group(self, **kwargs) -> str:
+        self.leave_calls.append(kwargs)
+        return self.result
+
+
+@pytest.fixture
+def fake_proposals() -> FakeProposals:
+    return FakeProposals()
