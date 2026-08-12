@@ -257,3 +257,175 @@ async def test_handle_request_untrusted_text_truncated(store) -> None:
     )
     row = (await store.list_requests(status="pending"))[0]
     assert len(row.nickname) <= 200 and len(row.comment) <= 500  # 入库前截断（DESIGN §5）
+
+
+# ---------------- decide / list_pending_text / expire_stale ----------------
+
+
+async def _queue_friend(svc, store, *, user_id="30003", flag="fg-1") -> int:
+    await svc.handle_request(
+        FriendRequestEvent(user_id=user_id, comment="", flag=flag), "111", "aiocqhttp"
+    )
+    return (await store.list_requests(status="pending"))[0].id
+
+
+async def test_decide_approve_success(store) -> None:
+    client = FakeClient()
+    svc, notifier = _make_service(store, client)
+    rid = await _queue_friend(svc, store)
+    result = await svc.decide(rid, "approve", "10001", "command")
+    assert "同意" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "approved" and row.decided_by == "10001"
+    params = dict(client.calls)
+    assert params["set_friend_add_request"] == {"flag": "fg-1", "approve": True, "self_id": 111}
+    # approval_result 回执：仅投递审批群/审批员，不兜底到全局管理员（Plan 1 Handoff）
+    assert any(
+        cat == "approval" and "已同意" in text and escalate is False
+        for cat, text, escalate in notifier.sent
+    )
+    logs = await store.list_audit(action="approval_approve")
+    assert len(logs) == 1 and logs[0].source == "command"
+
+
+async def test_decide_double_claim(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_friend(svc, store)
+    await svc.decide(rid, "approve", "10001", "command")
+    second = await svc.decide(rid, "reject", "10002", "command")
+    assert "已被" in second  # CAS 认领失败（DESIGN §4.3 / §15 并发用例）
+
+
+async def test_decide_not_found(store) -> None:
+    svc, _ = _make_service(store, FakeClient())
+    assert "不存在" in await svc.decide(999, "approve", "10001", "command")
+
+
+async def test_decide_expired(store) -> None:
+    client = FakeClient()
+    now = {"t": 1000.0}
+    svc, _ = _make_service(store, client, clock=lambda: now["t"])
+    rid = await _queue_friend(svc, store)
+    now["t"] += 73 * 3600  # 超过 flag_ttl_hours=72
+    result = await svc.decide(rid, "approve", "10001", "command")
+    assert "过期" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "expired"
+    assert "set_friend_add_request" not in dict(client.calls)  # 不再调用 API
+
+
+async def test_decide_client_offline_rolls_back(store) -> None:
+    svc, _ = _make_service(store, None)  # client_getter 恒返回 None
+    rid = await _queue_friend(svc, store)
+    result = await svc.decide(rid, "approve", "10001", "command")
+    assert "不在线" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "pending"  # 回滚，可再次认领（§7.2）
+    retry = await svc.decide(rid, "approve", "10001", "command")
+    assert "不在线" in retry
+
+
+async def test_decide_api_failure_marks_failed(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_friend(svc, store)
+    client.fail_actions.add("set_friend_add_request")
+    result = await svc.decide(rid, "approve", "10001", "command")
+    assert "失败" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "failed"
+
+
+async def test_decide_block_friend_blacklists_user(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_friend(svc, store)
+    result = await svc.decide(rid, "block", "10001", "command", reason="广告机")
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "blocked"
+    assert svc.blacklist.blocked_users == ["30003"]  # 拉黑 = 拒绝 + 黑名单（§7.2）
+    params = dict(client.calls)
+    assert params["set_friend_add_request"]["approve"] is False
+    assert "拉黑" in result
+
+
+async def test_decide_block_group_invite_blacklists_group(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    await svc.handle_request(
+        GroupInviteEvent(user_id="30003", group_id="555", flag="fg-9"), "111", "aiocqhttp"
+    )
+    rid = (await store.list_requests(status="pending"))[0].id
+    await svc.decide(rid, "block", "10001", "command")
+    assert svc.blacklist.blocked_groups == ["555"]
+    assert svc.blacklist.blocked_users == []  # 群邀请拉黑对象是群；邀请人另用「拉黑用户」
+
+
+async def test_auto_block_after_rejects(store) -> None:
+    cfg = StewardConfig({"approval": {"auto_block_after_rejects": 2}})
+    client = FakeClient()
+    svc, _ = _make_service(store, client, cfg=cfg)
+    rid1 = await _queue_friend(svc, store, flag="f1")
+    await svc.decide(rid1, "reject", "10001", "command")
+    assert svc.blacklist.blocked_users == []  # 1 次未达阈值
+    rid2 = await _queue_friend(svc, store, flag="f2")
+    await svc.decide(rid2, "reject", "10001", "command")
+    assert svc.blacklist.blocked_users == ["30003"]  # 达阈值自动拉黑（§7.1 熔断）
+
+
+async def test_notify_applicant_welcome(store) -> None:
+    cfg = StewardConfig({"approval": {"notify_applicant": True}})
+    client = FakeClient()
+    svc, _ = _make_service(store, client, cfg=cfg)  # welcome_delay=0 → 同步投递（测试确定性）
+    rid = await _queue_friend(svc, store)
+    await svc.decide(rid, "approve", "10001", "command")
+    params = dict(client.calls)
+    assert "send_private_msg" in params
+    assert params["send_private_msg"]["user_id"] == 30003
+
+
+async def test_notify_applicant_disabled_by_default(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_friend(svc, store)
+    await svc.decide(rid, "approve", "10001", "command")
+    assert "send_private_msg" not in dict(client.calls)  # v2 默认 false（§7.2）
+
+
+async def test_close_cancels_delayed_welcome(store) -> None:
+    cfg = StewardConfig({"approval": {"notify_applicant": True}})
+    client = FakeClient()
+    svc = ApprovalService(
+        store, cfg, FakeNotifier(), lambda s: client, clock=lambda: 1000.0, welcome_delay=60.0
+    )
+    svc.blacklist = FakeBlacklist()
+    rid = await _queue_friend(svc, store)
+    await svc.decide(rid, "approve", "10001", "command")
+    await svc.close()  # 取消挂起的延迟欢迎任务（terminate 生命周期）
+    assert "send_private_msg" not in dict(client.calls)
+
+
+async def test_list_pending_text(store) -> None:
+    client = FakeClient()
+    client.stranger_names[30003] = "小明"
+    now = {"t": 1000.0}
+    svc, _ = _make_service(store, client, clock=lambda: now["t"])
+    assert await svc.list_pending_text() == "当前没有待审申请。"
+    await _queue_friend(svc, store)
+    await svc.handle_request(
+        GroupInviteEvent(user_id="40004", group_id="555", flag="fg-2"), "111", "aiocqhttp"
+    )
+    text = await svc.list_pending_text(page=1)
+    assert "小明" in text and "555" in text and "剩余" in text
+    assert "fg-" not in text  # flag 不进任何消息
+
+
+async def test_expire_stale(store) -> None:
+    client = FakeClient()
+    now = {"t": 1000.0}
+    svc, _ = _make_service(store, client, clock=lambda: now["t"])
+    await _queue_friend(svc, store)
+    now["t"] += 73 * 3600
+    assert await svc.expire_stale() == 1  # §7.2 后台任务入口
+    assert await store.list_requests(status="pending") == []

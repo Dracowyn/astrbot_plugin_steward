@@ -300,3 +300,151 @@ class ApprovalService:
             await self.blacklist.block_user(
                 user_id, f"累计被拒 {count} 次，自动拉黑", "auto", "approval"
             )
+
+    # ---------------- 人工裁决 ----------------
+
+    async def decide(
+        self,
+        request_id: int,
+        action: Literal["approve", "reject", "block"],
+        operator: str,
+        source: str,
+        reason: str = "",
+    ) -> str:
+        """人工/LLM/WebUI 裁决统一入口，返回人可读结果（§7.2）。"""
+        claimed = await self._store.cas_claim_request(
+            request_id, operator, now=int(self._clock())
+        )
+        if claimed is None:
+            return await self._describe_unclaimable(request_id)
+        now = int(self._clock())
+        if now > claimed.expires_at:
+            await self._store.finalize_request(request_id, "expired", "认领时已过期", now=now)
+            return f"审批 #{request_id} 已过期（flag 失效），未执行任何操作。"
+        if self._client_getter(claimed.self_id) is None:
+            await self._store.finalize_request(request_id, "pending", "", now=now)
+            return f"账号 {claimed.self_id} 当前不在线，审批 #{request_id} 已放回待审，稍后再试。"
+        error = await self._call_set_request(claimed, action == "approve", reason)
+        if error is not None:
+            await self._store.finalize_request(request_id, "failed", error, now=now)
+            return f"审批 #{request_id} 执行失败：{error}"
+        return await self._finalize_success(claimed, action, operator, source, reason)
+
+    async def _describe_unclaimable(self, request_id: int) -> str:
+        row = await self._store.get_request(request_id)
+        if row is None:
+            return f"审批 #{request_id} 不存在。"
+        return f"审批 #{request_id} 已被 {row.decided_by or '系统'} 处理（当前状态：{row.status}）。"
+
+    async def _finalize_success(
+        self, row: RequestRow, action: str, operator: str, source: str, reason: str
+    ) -> str:
+        now = int(self._clock())
+        status = {"approve": "approved", "reject": "rejected", "block": "blocked"}[action]
+        await self._store.finalize_request(row.id, status, reason, now=now)
+        await self._store.add_audit(
+            f"approval_{action}",
+            self._request_target(row),
+            json.dumps({"reason": reason}, ensure_ascii=False),
+            operator,
+            source,
+        )
+        action_text = ACTION_TEXTS[action]
+        # 回执仅投递审批群/审批员，不兜底到全局管理员（Plan 1 Handoff / §7.2）
+        await self._notifier.send_admin(
+            texts.render(
+                self._cfg,
+                "approval_result",
+                request_id=row.id,
+                action_text=action_text,
+                operator=operator,
+                reason=reason,
+            ),
+            category="approval",
+            escalate_to_admins=False,
+        )
+        if action == "block":
+            await self._block_request_target(row, operator, reason)
+        if action == "reject":
+            await self._maybe_auto_block(row.user_id)
+        if (
+            action == "approve"
+            and row.kind == KIND_FRIEND
+            and self._cfg.approval.notify_applicant
+        ):
+            await self._schedule_welcome(row)
+        target = row.nickname or row.user_id if row.kind == KIND_FRIEND else row.group_id
+        return f"审批 #{row.id} 已{action_text}（{KIND_TEXTS[row.kind]}：{target}）。"
+
+    async def _block_request_target(self, row: RequestRow, operator: str, reason: str) -> None:
+        """拉黑 = 拒绝 + 黑名单（source=approval，§7.2）。
+
+        好友申请拉黑申请人；群邀请拉黑目标群（邀请人可另用「拉黑用户」处理）。
+        """
+        if self.blacklist is None:
+            logger.error("ApprovalService.blacklist 未注入，跳过连带拉黑：request_id=%s", row.id)
+            return
+        block_reason = reason or f"审批 #{row.id} 拉黑"
+        if row.kind == KIND_FRIEND:
+            await self.blacklist.block_user(row.user_id, block_reason, operator, "approval")
+        else:
+            await self.blacklist.block_group(row.group_id or "", block_reason, operator, "approval")
+
+    # ---------------- 申请人回执（§7.2，默认关闭） ----------------
+
+    async def _schedule_welcome(self, row: RequestRow) -> None:
+        """好友申请同意后延迟私聊欢迎语；失败仅记日志（好友关系建立有延迟）。
+
+        welcome_delay<=0 时同步执行（测试确定性）；否则创建受管延迟任务。
+        文案为内置常量：texts 模板集已随 Plan 1 冻结为 22 个 key，
+        自定义欢迎语留待后续版本扩展模板时提供。
+        """
+        if self._welcome_delay <= 0:
+            await self._send_welcome(row)
+            return
+        task = asyncio.create_task(self._delayed_welcome(row))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _delayed_welcome(self, row: RequestRow) -> None:
+        await asyncio.sleep(self._welcome_delay)
+        await self._send_welcome(row)
+
+    async def _send_welcome(self, row: RequestRow) -> None:
+        client = self._client_getter(row.self_id)
+        if client is None:
+            logger.info("欢迎语投递跳过：账号 %s 不在线", row.self_id)
+            return
+        try:
+            await client.call_action(
+                "send_private_msg",
+                user_id=int(row.user_id),
+                message=APPLICANT_WELCOME_TEXT,
+                self_id=int(row.self_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - 拒绝场景不可达、失败仅记日志（§7.2）
+            logger.info("欢迎语投递失败（可忽略）：%s", exc)
+
+    # ---------------- 查询与后台入口 ----------------
+
+    async def list_pending_text(self, page: int = 1) -> str:
+        """待审清单分页文本，含剩余有效期（§7.2）。不含 flag。"""
+        rows = await self._store.list_requests(
+            status="pending", page=page, page_size=self._cfg.output.page_size
+        )
+        if not rows:
+            return "当前没有待审申请。" if page <= 1 else f"第 {page} 页没有待审申请。"
+        now = self._clock()
+        lines = [f"待审申请（第 {page} 页）："]
+        for row in rows:
+            remaining = max(int((row.expires_at - now) // 3600), 0)
+            body = f"#{row.id} {KIND_TEXTS[row.kind]} {row.nickname or '未知'}（{row.user_id}）"
+            if row.kind == KIND_GROUP_INVITE:
+                body += f" → 群 {row.group_name or '-'}（{row.group_id}）"
+            lines.append(f"{body}，剩余 {remaining} 小时")
+        lines.append("回复「审批 同意/拒绝/拉黑 <编号> [理由]」处理。")
+        return "\n".join(lines)
+
+    async def expire_stale(self) -> int:
+        """把已过 expires_at 的 pending 批量置 expired（§7.2 后台任务入口）。"""
+        return await self._store.expire_stale_requests(int(self._clock()))
