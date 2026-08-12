@@ -341,6 +341,9 @@ class TosService(TosTickMixin):
         豁免捷径（v2 收窄）：仅 Bot 全局管理员邀请 + admin_invite_auto_agree。
         审批群（approval.manage_group）强制 exempt。
         tos.enabled=false：仍整行记账 pending（重开时 tick 重算 deadline），但不发群提示。
+        入群事件通知（notice_group_increase）归属风控域（DESIGN §9.3 表行 4）：
+        由 RiskService._on_self_join 发送，本函数只管条款状态与群内条款提示，
+        不重复通知管理员（Plan 4 收尾 fix：原实现存在双重通知）。
         """
         ts = int(time.time()) if now is None else now
         gid, sid = str(group_id), str(self_id)
@@ -348,14 +351,6 @@ class TosService(TosTickMixin):
         inviter = str(inviter_id or "")
         async with self._lock_for(gid, sid):
             await self._apply_join(gid, sid, platform_id, name, inviter, ts)
-        if self._cfg.notice.on_group_increase:
-            await self._notifier.send_admin(
-                self._render(
-                    "notice_group_increase",
-                    group_name=name or gid, group_id=gid, operator_id=inviter or "未知",
-                ),
-                category="group_increase",
-            )
 
     async def _apply_join(
         self, gid: str, sid: str, platform_id: str, name: str, inviter: str, ts: int

@@ -76,8 +76,9 @@ async def test_handle_join_normal_pending_prompt_notify(
     assert svc.get_cached("1001", "9000") == STATUS_PENDING  # 缓存同步
     prompts = fake_client.sent_group_texts()
     assert len(prompts) == 1 and "同意条款" in prompts[0]
-    assert len(fake_notifier.sent) == 1
-    assert fake_notifier.sent[0][1] == "group_increase"
+    # 入群事件通知归属风控域（DESIGN §9.3 表行 4），由 RiskService 发送；
+    # handle_join 本身不再重复通知管理员（Plan 4 收尾 fix）。
+    assert fake_notifier.sent == []
 
 
 async def test_handle_join_rejoin_resets_stale_fields(store: Store, make_service) -> None:
@@ -142,7 +143,7 @@ async def test_handle_join_disabled_records_without_prompt(
     row = await store.get_tos("1001", "9000")
     assert row is not None and row.status == STATUS_PENDING  # 记账，便于日后开启重算
     assert fake_client.sent_group_texts() == []  # 禁用期间不打扰群
-    assert len(fake_notifier.sent) == 1  # 入群通知照发
+    assert fake_notifier.sent == []  # 入群事件通知归属风控域，handle_join 不发
 
 
 async def test_handle_join_notice_switch_off(store: Store, make_service, fake_notifier) -> None:
