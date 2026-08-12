@@ -14,7 +14,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from core import texts
+from . import texts
 
 logger = logging.getLogger(__name__)
 

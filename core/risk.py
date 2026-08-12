@@ -19,8 +19,8 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from core import texts
-from core.store import Store
+from . import texts
+from .store import Store
 
 logger = logging.getLogger(__name__)
 
