@@ -2,7 +2,8 @@
 
 main.py 只做装饰器注册、依赖装配与参数转发，业务逻辑在 core/ 各域模块（DESIGN §4）。
 Plan 2 装配：store / config / accounts / notifier + 原始事件分流器 + 审批与关系管理指令。
-ToS 拦截器（Plan 3）、notice 风控（Plan 4）、LLM 工具与 WebUI（Plan 5）后续接入。
+Plan 3 装配：ToS 拦截器与条款状态指令。Plan 4 装配：notice 风控（RiskService）与抽查
+指令（InspectService）。LLM 工具与 WebUI（Plan 5）后续接入。
 
 运行时以 data.plugins.astrbot_plugin_steward.main 包路径导入（star_manager.py:1114），
 因此对 core 的导入必须使用包内相对导入。
@@ -33,7 +34,9 @@ from .core.blacklist import BlacklistService, format_blacklist_text
 from .core.config import StewardConfig
 from .core.confirm import ConfirmBusyError, confirm_action
 from .core.events import NoticeEvent, parse_raw
+from .core.inspect import InspectService
 from .core.notify import Notifier
+from .core.risk import RiskService, should_consume
 from .core.roster import BatchResult, RosterError, RosterService, parse_id_list, parse_page
 from .core.store import Store
 from .core.tos import (
@@ -115,7 +118,7 @@ class Steward(Star):
     # ---------------- 生命周期 ----------------
 
     async def initialize(self) -> None:
-        """插件激活：开库、预热账号映射、ToS 域装配、启动自检、后台调度与过期清理。"""
+        """插件激活：开库、预热账号映射、ToS/风控/抽查域装配、启动自检、后台调度与过期清理。"""
         data_dir = StarTools.get_data_dir("astrbot_plugin_steward")
         await self.store.open(data_dir / "steward.db")
         for self_id, platform_id in await self.accounts.list_accounts():
@@ -130,12 +133,29 @@ class Steward(Star):
             self._get_admins,
         )
         await self.tos.load_cache()
+        # ---- Plan 4：风控与抽查装配 ----
+        self.inspector = InspectService(
+            self.cfg,
+            self._get_client,
+            self.notifier,
+            audit_func=self.store.add_audit,
+        )
+        self.risk = RiskService(
+            self.store,
+            self.cfg,
+            self.notifier,
+            self._get_client,
+            self.blacklist,
+            self.tos,
+            self._get_admins,
+        )
+        self.risk.inspect_func = self.inspector.inspect_to_admin
         self._notice_handler = self._on_notice
         self._run_startup_checks()
         self._spawn(self._scheduler_loop(), "scheduler")
 
     async def terminate(self) -> None:
-        """插件禁用/重载：停 ToS 域与后台任务、冲刷通知缓冲，最后关库。"""
+        """插件禁用/重载：停 ToS/风控域与后台任务、冲刷通知缓冲，最后关库。"""
         # ---- ToS 域清理（Plan 3，DESIGN §4.3）----
         self.tos.shutdown()  # 置就绪标志 False：残留调用立即按"缓存未就绪"放行
         for task in list(self._bg_tasks):
@@ -144,6 +164,7 @@ class Steward(Star):
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
         self._bg_tasks.clear()
         await self.approval.close()
+        await self.risk.close()
         await self.notifier.close()
         await self.store.close()
 
@@ -550,48 +571,21 @@ class Steward(Star):
         if exc is not None:
             logger.error("后台任务 %s 异常退出：%r", task.get_name(), exc)
 
-    async def _fetch_group_name(
-        self, platform_id: str, self_id: str, group_id: str
-    ) -> str:
-        """取群名用于条款文案与列表展示；失败返回空串（服务层退化为显示群号）。"""
-        client = self._get_platform_client(platform_id)
-        if client is None:
-            return ""
-        try:
-            info = await client.call_action(
-                "get_group_info", group_id=int(group_id), self_id=int(self_id)
-            )
-        except Exception:
-            logger.warning("get_group_info 失败：group=%s（群名留空）", group_id)
-            return ""
-        return str(info.get("group_name", "")) if isinstance(info, dict) else ""
+    # ---------------- notice 分流回调（Plan 2 装配点 / Plan 4 风控接管） ----------------
 
-    # ---------------- notice 分流回调（Plan 2 装配点） ----------------
+    async def _on_notice(self, ev: NoticeEvent, event: AstrMessageEvent) -> None:
+        """Plan 2 分流器注入点：消费 §9 所列 notice -> RiskService；消费后 stop_event。
 
-    async def _on_notice(self, notice: NoticeEvent, event: AstrMessageEvent) -> None:
-        """Bot 自身入群 → 启动 ToS 流程（DESIGN §6.2）。
-
-        参数顺序 (notice, event) 匹配 `on_raw_event` 的实际调用约定
-        `await self._notice_handler(parsed, event)`（NoticeHandler 类型别名同序）。
-        Plan 4 在 handle_join 之前插入 §9.2 入群风控：命中即退群并 return，
-        不进入 ToS 流程（"先过风控，通过后 pending"）。
+        未消费的 notice（戳一戳、他人进退群等）直接 return 不 stop，
+        不影响其他插件（DESIGN §4.1）。RiskService.handle_notice 内部处理
+        group_increase（Bot 自身入群）时先过 §9.2 风控，通过后再驱动
+        `self.tos.handle_join`（DESIGN §6.2）——取代 Plan 3 装配阶段本方法的
+        直接调用，避免重复实现入群分支（Plan 5 交接注意事项）。
         """
-        if notice.notice_type != "group_increase":
+        if not should_consume(ev, str(event.get_self_id())):
             return
-        self_id = str(event.message_obj.self_id)
-        if str(notice.user_id) != self_id:
-            return  # 他人入群不归 ToS 管
-        group_id = str(notice.group_id or "")
-        if not group_id:
-            return
-        platform_id = event.get_platform_id()
-        await self.tos.handle_join(
-            group_id,
-            self_id,
-            platform_id,
-            await self._fetch_group_name(platform_id, self_id, group_id),
-            str(notice.operator_id or ""),
-        )
+        await self.risk.handle_notice(ev, event)
+        event.stop_event()
 
     # ---------------- ToS 拦截器（DESIGN §4.1 第 2 条 / §6.3） ----------------
 
@@ -779,11 +773,13 @@ class Steward(Star):
     def _tick_services(self) -> list[tuple[str, Any]]:
         """实现了 `async def tick(self, now: int)` 的域服务。
 
-        挂载约定：Plan 4 的 risk/inspect 等服务实现同名方法后加入本表即接入调度。
+        挂载约定：新增域服务实现同名方法后加入本表即接入调度；
+        Plan 4 的 risk（风暴窗口维护，§9.1）已按此约定接入，inspect 无 tick 不挂载。
         """
         candidates = (
             ("tos", getattr(self, "tos", None)),
             ("approval", getattr(self, "approval", None)),
+            ("risk", getattr(self, "risk", None)),
         )
         return [(n, s) for n, s in candidates if s is not None and hasattr(s, "tick")]
 
@@ -814,3 +810,16 @@ class Steward(Star):
         yield await self._text_reply(
             event, _format_tos_page(rows, page, self.cfg.output.page_size)
         )
+
+    # ---------------- 抽查指令（DESIGN §10 / §8.1：Bot 全局管理员） ----------------
+
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("抽查")
+    async def cmd_inspect(self, event: AstrMessageEvent, group_id: str, count: int = 0):
+        """抽查 [群号] [数量]：拉取群最近聊天记录并以合并转发回复（仅 Bot 管理员，§10）。
+
+        count 缺省 0 由 `InspectService.clamp_count` 归一到 inspect.default_count；
+        回复/降级/审计留痕均由 InspectService 内部完成，本指令只做参数转发。
+        """
+        await self.inspector.inspect_to_event(event, group_id, count)
