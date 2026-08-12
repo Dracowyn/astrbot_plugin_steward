@@ -12,6 +12,8 @@ from core.tos import (
     STATUS_PENDING,
     collect_global_config_warnings,
     decide_intercept,
+    extract_post_type,
+    is_approver_command,
     match_tos_command,
     parse_command_aliases,
     strip_wake_tokens,
@@ -178,3 +180,42 @@ def test_collect_global_config_warnings_all_hit() -> None:
 def test_collect_global_config_warnings_tolerates_missing_section() -> None:
     # empty_mention_waiting 框架默认 True（default.py:94），缺省视为开启
     assert len(collect_global_config_warnings({})) == 1
+
+
+# ---------------- 拦截器入参辅助（DESIGN §6.3 / §4.1） ----------------
+
+
+def test_is_approver_command_matches_plugin_commands() -> None:
+    approvers = ("600", "601")
+    commands = ("待审", "审批")
+    assert is_approver_command("待审", "600", approvers, commands, ("/",)) is True
+    assert is_approver_command("/审批 同意 3", "601", approvers, commands, ("/",)) is True
+    assert is_approver_command("@管家 待审", "600", approvers, commands, ("/",)) is True
+    assert is_approver_command("审批同意3", "600", approvers, commands, ("/",)) is True
+
+
+def test_is_approver_command_rejects_non_approver_and_other_text() -> None:
+    approvers = ("600",)
+    commands = ("待审", "审批")
+    assert is_approver_command("待审", "999", approvers, commands, ("/",)) is False
+    assert is_approver_command("随便聊聊", "600", approvers, commands, ("/",)) is False
+    assert is_approver_command("待审", "", approvers, commands, ("/",)) is False
+    assert is_approver_command("我在等待审批", "600", approvers, commands, ("/",)) is False
+    # 配置里的审批员 ID 可能是数字类型（schema list 未强制字符串）
+    assert is_approver_command("待审", "600", [600], commands, ("/",)) is True
+
+
+def test_extract_post_type_reads_raw_message() -> None:
+    assert extract_post_type({"post_type": "message"}) == "message"
+    assert extract_post_type({"post_type": "notice"}) == "notice"
+    assert extract_post_type({}) == ""
+    assert extract_post_type(None) == ""
+    assert extract_post_type("不是 mapping") == ""
+
+
+def test_extract_post_type_tolerates_broken_raw_message() -> None:
+    class _Broken:
+        def get(self, key: str, default: object = None) -> object:
+            raise RuntimeError("raw_message 损坏")
+
+    assert extract_post_type(_Broken()) == ""  # 取不到 → 按"非 message"放行
