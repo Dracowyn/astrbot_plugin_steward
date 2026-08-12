@@ -95,3 +95,27 @@ def truncate_untrusted(s: str, limit: int) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(limit - 1, 0)] + "…"
+
+
+class _SafeFormatDict(dict):
+    """format_map 用：缺失占位符原样保留 {key} 并记 warning（DESIGN §13）。"""
+
+    def __missing__(self, key: str) -> str:
+        logger.warning("文案模板缺少占位符参数：{%s}", key)
+        return "{" + key + "}"
+
+
+def render(cfg: ConfigLike, key: str, **params: Any) -> str:
+    """渲染文案：配置覆盖（空白视为未覆盖）→ 内置默认 → 单遍 format_map。
+
+    未知 key 抛 KeyError（属编码错误，fail-fast）；
+    模板为空字符串（如 *_reply 默认）返回 ""，调用方按"空即不发"处理。
+    """
+    if key not in DEFAULT_TEXTS:
+        raise KeyError(f"未知文案模板 key: {key}")
+    override = cfg.texts.get(key)
+    template = override if override.strip() else DEFAULT_TEXTS[key]
+    if not template:
+        return ""
+    values = _SafeFormatDict({k: str(v) for k, v in params.items()})
+    return template.format_map(values)
