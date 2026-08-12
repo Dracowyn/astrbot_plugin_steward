@@ -190,6 +190,20 @@ async def test_admin_toggle_window_expiry_no_abuse(env_factory) -> None:
     assert await e.store.is_blacklisted("group", "777") is False
 
 
+async def test_concurrent_abuse_hits_block_group_once(env_factory) -> None:
+    # M-abuse：两条 notice 并发命中同一群的滥用处置（阈值=1，单条即命中）——
+    # _handle_abuse 是 check-then-act，无锁时两者会双双越过黑名单前置检查、
+    # 重复退群/通知/污染风暴计数。按 group_id 加锁串行化后只处置一次。
+    e = await env_factory({"abuse": {"admin_toggle_threshold": 1}})
+    await asyncio.gather(
+        e.svc.handle_notice(notice("group_admin", sub_type="set"), e.event),
+        e.svc.handle_notice(notice("group_admin", sub_type="unset"), e.event),
+    )
+    assert [c[3] for c in e.blacklist.group_calls] == ["abuse"]  # 只拉黑一次
+    assert len([t for c, t in e.notifier.sent if c == "abuse"]) == 1  # 只通知一次
+    assert len(await e.store.list_audit(action="abuse_block")) == 1  # 只落一条审计
+
+
 async def test_abuse_idempotent_when_already_blacklisted(env_factory) -> None:
     e = await env_factory()
     await e.store.upsert_black("group", "777", "旧原因", "10001", "manual")

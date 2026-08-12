@@ -157,6 +157,7 @@ class RiskService:
         self.inspect_func: InspectFunc | None = None  # main 装配 inspector.inspect_to_admin
         self._abuse_hits: list[int] = []  # 滥用拉黑时间戳（风暴熔断数据源，进程内即可）
         self._storm_active = False
+        self._abuse_locks: dict[str, asyncio.Lock] = {}  # 按 group_id 串行化滥用处置（M-abuse）
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
 
@@ -249,6 +250,14 @@ class RiskService:
 
     # ---------------- 滥用统一处置（§9.1，幂等唯一入口） ----------------
 
+    def _abuse_lock(self, group_id: str) -> asyncio.Lock:
+        """取（或惰性建）某群的滥用处置锁（M-abuse）。"""
+        lock = self._abuse_locks.get(group_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._abuse_locks[group_id] = lock
+        return lock
+
     async def _handle_abuse(
         self, group_id: str, self_id: str, rule: str, detail: str, *, in_group: bool, now: int
     ) -> None:
@@ -256,34 +265,38 @@ class RiskService:
 
         幂等：目标已在黑名单 -> 只记日志，不重复动作/通知。admin_toggle / quick_kick /
         leave_loop / kick_block 多规则同时命中时由此保证只处置一次（§9.1）。
+        check-then-act 跨多个 await，两条 notice 并发命中同一群会双双越过黑名单
+        前置检查、重复退群/通知/污染风暴计数（M-abuse）——故按 group_id 加锁串行化，
+        后到者在锁内重查黑名单即幂等返回。
         告别文案先于拉黑发送：BlacklistService.block_group 的连带动作会立刻退群，
         先发后拉黑才能保证群内告别可达（净效果与 §9.1 顺序等价）；set_group_leave
         为连带退群被关闭（on_block_group_leave=false）时的兜底，重复调用由 _call 吞掉。
         """
-        if await self._store.is_blacklisted("group", group_id):
-            logger.info("群 %s 已在黑名单，滥用规则 %s 幂等跳过", group_id, rule)
-            return
-        group_name = await self._display_group_name(self_id, group_id, in_group=in_group)
-        if in_group:
-            await self._send_group(
-                self_id, group_id, texts.render(self._cfg, "abuse_leave", rule=rule)
+        async with self._abuse_lock(group_id):
+            if await self._store.is_blacklisted("group", group_id):
+                logger.info("群 %s 已在黑名单，滥用规则 %s 幂等跳过", group_id, rule)
+                return
+            group_name = await self._display_group_name(self_id, group_id, in_group=in_group)
+            if in_group:
+                await self._send_group(
+                    self_id, group_id, texts.render(self._cfg, "abuse_leave", rule=rule)
+                )
+            await self._blacklist.block_group(
+                group_id, f"滥用风控自动拉黑（规则={rule}；{detail}）", "system", "abuse"
             )
-        await self._blacklist.block_group(
-            group_id, f"滥用风控自动拉黑（规则={rule}；{detail}）", "system", "abuse"
-        )
-        if in_group:
-            await self._call(self_id, "set_group_leave", group_id=group_id)
-        await self._store.add_audit(
-            "abuse_block", f"group:{group_id}", f"规则={rule}；{detail}", "system", "auto", now=now
-        )
-        await self._record_abuse_hit(now)
-        await self._notifier.send_admin(
-            texts.render(
-                self._cfg, "notice_abuse",
-                group_name=group_name, group_id=group_id, rule=rule, detail=detail,
-            ),
-            category="abuse",
-        )
+            if in_group:
+                await self._call(self_id, "set_group_leave", group_id=group_id)
+            await self._store.add_audit(
+                "abuse_block", f"group:{group_id}", f"规则={rule}；{detail}", "system", "auto", now=now
+            )
+            await self._record_abuse_hit(now)
+            await self._notifier.send_admin(
+                texts.render(
+                    self._cfg, "notice_abuse",
+                    group_name=group_name, group_id=group_id, rule=rule, detail=detail,
+                ),
+                category="abuse",
+            )
 
     async def _record_abuse_hit(self, now: int) -> None:
         """记一次滥用拉黑并评估风暴熔断（§9.1 跨群协同攻击）。"""
