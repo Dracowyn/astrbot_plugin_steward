@@ -305,3 +305,118 @@ class Store:
             (key, value),
         )
         await self.db.commit()
+
+    # ---------------- tos_status ----------------
+
+    _TOS_CAS_FIELDS = frozenset(
+        {
+            "agreed_by",
+            "tos_version",
+            "deadline",
+            "reminded",
+            "last_prompt_at",
+            "status_source",
+            "group_name",
+        }
+    )
+
+    async def get_tos(self, group_id: str, self_id: str) -> TosRow | None:
+        cursor = await self.db.execute(
+            "SELECT * FROM tos_status WHERE group_id = ? AND self_id = ?",
+            (group_id, self_id),
+        )
+        row = await cursor.fetchone()
+        return _tos_row(row) if row else None
+
+    async def upsert_tos_reset(
+        self,
+        group_id: str,
+        self_id: str,
+        platform_id: str,
+        group_name: str,
+        status: str,
+        deadline: int | None,
+        *,
+        status_source: str = "event",
+        now: int | None = None,
+    ) -> None:
+        """整行重置式 upsert（DESIGN §6.2）。
+
+        joined_at=now、reminded=0、last_prompt_at/agreed_by/tos_version 清空，
+        防止退群重入后残留旧字段吞掉提醒。
+        group_name 为用户可控文本，必须由调用方先经 texts.truncate_untrusted 净化。
+        """
+        ts = _now_or(now)
+        await self.db.execute(
+            """
+            INSERT INTO tos_status (
+              group_id, self_id, platform_id, group_name, status, status_source,
+              agreed_by, tos_version, joined_at, deadline, last_prompt_at,
+              reminded, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, '', ?, ?, NULL, 0, ?)
+            ON CONFLICT(group_id, self_id) DO UPDATE SET
+              platform_id = excluded.platform_id,
+              group_name = excluded.group_name,
+              status = excluded.status,
+              status_source = excluded.status_source,
+              agreed_by = NULL,
+              tos_version = '',
+              joined_at = excluded.joined_at,
+              deadline = excluded.deadline,
+              last_prompt_at = NULL,
+              reminded = 0,
+              updated_at = excluded.updated_at
+            """,
+            (group_id, self_id, platform_id, group_name, status, status_source, ts, deadline, ts),
+        )
+        await self.db.commit()
+
+    async def cas_update_tos_status(
+        self,
+        group_id: str,
+        self_id: str,
+        expect: str,
+        new: str,
+        *,
+        now: int | None = None,
+        **fields: Any,
+    ) -> bool:
+        """CAS 状态迁移：仅当当前 status == expect 才更新，返回是否成功。
+
+        fields 只允许 _TOS_CAS_FIELDS 白名单内的列名（防拼接注入）。
+        """
+        illegal = set(fields) - self._TOS_CAS_FIELDS
+        if illegal:
+            raise ValueError(f"不允许的 tos_status 字段: {sorted(illegal)}")
+        ts = _now_or(now)
+        assignments = ["status = ?", "updated_at = ?"]
+        params: list[Any] = [new, ts]
+        for key in sorted(fields):
+            assignments.append(f"{key} = ?")
+            params.append(fields[key])
+        params.extend([group_id, self_id, expect])
+        cursor = await self.db.execute(
+            f"UPDATE tos_status SET {', '.join(assignments)} "
+            "WHERE group_id = ? AND self_id = ? AND status = ?",
+            params,
+        )
+        await self.db.commit()
+        return cursor.rowcount > 0
+
+    async def list_tos(
+        self, self_id: str | None = None, status: str | None = None
+    ) -> list[TosRow]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if self_id is not None:
+            clauses.append("self_id = ?")
+            params.append(self_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        cursor = await self.db.execute(
+            f"SELECT * FROM tos_status{where} ORDER BY group_id", params
+        )
+        rows = await cursor.fetchall()
+        return [_tos_row(r) for r in rows]

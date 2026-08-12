@@ -49,3 +49,60 @@ async def test_meta_roundtrip(store: Store) -> None:
     assert await store.get_meta("bootstrapped:10001") == "1"
     await store.set_meta("bootstrapped:10001", "2")  # 覆盖写
     assert await store.get_meta("bootstrapped:10001") == "2"
+
+
+# ---------------- tos_status ----------------
+
+
+async def test_upsert_tos_reset_and_get(store: Store) -> None:
+    await store.upsert_tos_reset("g1", "bot1", "aiocqhttp", "测试群", "pending", 1000, now=100)
+    row = await store.get_tos("g1", "bot1")
+    assert row is not None
+    assert row.status == "pending"
+    assert row.status_source == "event"
+    assert row.joined_at == 100
+    assert row.deadline == 1000
+    assert row.reminded == 0
+    assert await store.get_tos("g1", "bot2") is None  # self_id 隔离
+
+
+async def test_upsert_tos_reset_clears_stale_fields(store: Store) -> None:
+    await store.upsert_tos_reset("g1", "bot1", "aiocqhttp", "测试群", "pending", 1000, now=100)
+    ok = await store.cas_update_tos_status(
+        "g1", "bot1", "pending", "agreed", agreed_by="123", reminded=1
+    )
+    assert ok is True
+    # 退群重入：整行重置，不残留 agreed_by / reminded（DESIGN §6.2）
+    await store.upsert_tos_reset("g1", "bot1", "aiocqhttp", "测试群2", "pending", 2000, now=200)
+    row = await store.get_tos("g1", "bot1")
+    assert row is not None
+    assert row.status == "pending"
+    assert row.agreed_by is None
+    assert row.reminded == 0
+    assert row.joined_at == 200
+    assert row.group_name == "测试群2"
+
+
+async def test_cas_update_tos_status_rejects_wrong_expect(store: Store) -> None:
+    await store.upsert_tos_reset("g1", "bot1", "aiocqhttp", "", "pending", None)
+    assert await store.cas_update_tos_status("g1", "bot1", "pending", "agreed") is True
+    # 已是 agreed，按 pending 前置状态 CAS 必须失败（同意 vs 超时退群竞态，DESIGN §4.3）
+    assert await store.cas_update_tos_status("g1", "bot1", "pending", "left") is False
+    row = await store.get_tos("g1", "bot1")
+    assert row is not None and row.status == "agreed"
+
+
+async def test_cas_update_tos_status_rejects_illegal_field(store: Store) -> None:
+    await store.upsert_tos_reset("g1", "bot1", "aiocqhttp", "", "pending", None)
+    with pytest.raises(ValueError):
+        await store.cas_update_tos_status("g1", "bot1", "pending", "agreed", status="hack")
+
+
+async def test_list_tos_filters(store: Store) -> None:
+    await store.upsert_tos_reset("g1", "bot1", "aiocqhttp", "", "pending", None)
+    await store.upsert_tos_reset("g2", "bot1", "aiocqhttp", "", "agreed", None)
+    await store.upsert_tos_reset("g3", "bot2", "aiocqhttp", "", "pending", None)
+    assert len(await store.list_tos()) == 3
+    assert len(await store.list_tos(self_id="bot1")) == 2
+    assert [r.group_id for r in await store.list_tos(status="pending")] == ["g1", "g3"]
+    assert [r.group_id for r in await store.list_tos(self_id="bot2", status="pending")] == ["g3"]
