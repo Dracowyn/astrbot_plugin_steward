@@ -279,14 +279,18 @@ def test_main_has_no_placeholder_markers() -> None:
 
 
 def test_autonomy_services_wired_in_initialize() -> None:
-    src = _src("initialize")
+    """装配语句本身在 initialize 提取出的 _wire_autonomy() 里（终审裁决 2：
+    initialize 超 50 行上限 1 行，零风险机械提取；本测试同步改取源目标，
+    语义等价，不属于"绕过"）；initialize 必须实际调用它，否则装配不会发生。"""
+    assert "self._wire_autonomy()" in _src("initialize")
+    src = _src("_wire_autonomy")
     for expected in (
         "MuteService(", "ProposalService(",
         "self.mutes.proposals = self.proposals",
         "self.proposals.mute = self.mutes",
         "self.approval.proposal_executor = self.proposals",
     ):
-        assert expected in src, f"initialize 缺少 {expected}"
+        assert expected in src, f"_wire_autonomy 缺少 {expected}"
 
 
 def test_mute_service_joins_scheduler_tick() -> None:
@@ -360,3 +364,17 @@ def test_mute_commands_are_admin_only() -> None:
         assert "permission_type" in [_deco_name(d) for d in decos]
         assert any("ADMIN" in ast.unparse(d) for d in decos)
         assert any("AIOCQHTTP" in ast.unparse(d) for d in decos)
+
+
+def test_autonomy_tools_do_not_wrap_trigger_summary() -> None:
+    """M-1：Global Constraint 是"入库前 truncate、出库回灌 LLM 前才 wrap"。
+
+    trigger_summary 只落库/落通知，不回灌 LLM，因此工具入口不得再对它调用
+    wrap_untrusted——服务层 MuteService/ProposalService 内部的 _clean()
+    （truncate_untrusted）才是唯一净化点，避免包裹前缀吃预算、超长时截断出
+    无闭合定界块。
+    """
+    for name in AUTONOMY_TOOLS:
+        src = _src(name)
+        assert "wrap_untrusted" not in src, f"{name} 不得对 trigger_summary 调用 wrap_untrusted"
+        assert "trigger_summary=event.message_str" in src, f"{name} 应直接传原始 message_str"

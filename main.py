@@ -170,7 +170,19 @@ class Steward(Star):
         )
         self.risk.inspect_func = self.inspector.inspect_to_admin
         self._notice_handler = self._on_notice
-        # ---- Plan 6：自主决策域装配（DESIGN §17）----
+        self._wire_autonomy()
+        self._run_startup_checks()
+        self._spawn(self._scheduler_loop(), "scheduler")
+        # ---- Plan 5：WebUI 路由装配 ----
+        self.webapi = WebApi(self)
+        self._register_web_api()
+
+    def _wire_autonomy(self) -> None:
+        """Plan 6：自主决策域装配（DESIGN §17）。
+
+        从 initialize 提取（终审裁决 2）：纯局部提取、零行为变更，只为把
+        initialize 压回 <50 行上限；本函数本身不做任何 I/O，因此不必是 async。
+        """
         self.mutes = MuteService(
             self.store, self.cfg, self.notifier, self.blacklist.is_protected_user
         )
@@ -182,11 +194,6 @@ class Steward(Star):
         self.mutes.proposals = self.proposals
         self.proposals.mute = self.mutes
         self.approval.proposal_executor = self.proposals
-        self._run_startup_checks()
-        self._spawn(self._scheduler_loop(), "scheduler")
-        # ---- Plan 5：WebUI 路由装配 ----
-        self.webapi = WebApi(self)
-        self._register_web_api()
 
     async def terminate(self) -> None:
         """插件禁用/重载：停 ToS/风控域与后台任务、冲刷通知缓冲，最后关库。
@@ -1328,7 +1335,10 @@ class Steward(Star):
             reason,
             self_id=str(event.get_self_id()),
             platform_id=self._platform_by_self.get(str(event.get_self_id()), "aiocqhttp"),
-            trigger_summary=llm_tools.wrap_untrusted(event.message_str or ""),
+            # M-1：只落库/落通知，不回灌 LLM——净化交给 MuteService._clean()
+            # 的 truncate_untrusted；此处不得再 wrap_untrusted（方向反了，见
+            # DESIGN §17 Global Constraint：入库先 truncate，出库回灌 LLM 才 wrap）。
+            trigger_summary=event.message_str or "",
         )
 
     @filter.llm_tool(name="steward_propose_leave_group")
@@ -1352,5 +1362,6 @@ class Steward(Star):
             platform_id=self._platform_by_self.get(self_id, "aiocqhttp"),
             group_name=(await self._group_names(self_id)).get(group_id, ""),
             reason=reason,
-            trigger_summary=llm_tools.wrap_untrusted(event.message_str or ""),
+            # M-1：同上，不 wrap_untrusted，交给 ProposalService 内部截断净化。
+            trigger_summary=event.message_str or "",
         )
