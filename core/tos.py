@@ -1,7 +1,7 @@
-"""服务条款（ToS）域：拦截判定、状态机、对账与超时后台任务（DESIGN §6）。
+"""ToS 域副作用层（DESIGN §6）：TosService 状态机、平台交互与统一写路径。
 
-纯判定函数（decide_intercept 等）零副作用可单测；TosService（Task 2-4 落地）
-汇集副作用，平台调用经 client_getter 依赖注入进入。
+纯判定层见 core/tos_decide.py，后台维护层见 core/tos_tick.py；本模块顶部按名
+re-export 两者的公开名，历史导入路径（`core.tos.*`）与既有测试全部保持不变。
 本模块不 import astrbot（DESIGN §4 分层原则）；包内引用一律相对导入。
 """
 
@@ -12,149 +12,49 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any, Literal
 
 from . import texts
-from .accounts import load_accounts_snapshot
 from .store import Store, TosRow
+from .tos_decide import (
+    STATUS_AGREED,
+    STATUS_EXEMPT,
+    STATUS_LEFT,
+    STATUS_PENDING,
+    InterceptDecision,
+    collect_global_config_warnings,
+    decide_intercept,
+    match_tos_command,
+    parse_command_aliases,
+    strip_wake_tokens,
+)
+from .tos_tick import (
+    RECONCILE_PROMPT_INTERVAL_SECONDS,
+    RECONCILE_PROMPT_LIMIT_PER_TICK,
+    TosTickMixin,
+)
 
 logger = logging.getLogger(__name__)
 
-# tos_status.status 取值（DESIGN §5/§6.1）
-STATUS_PENDING = "pending"
-STATUS_AGREED = "agreed"
-STATUS_EXEMPT = "exempt"
-STATUS_LEFT = "left"
-
-RECONCILE_PROMPT_LIMIT_PER_TICK = 5  # 每轮补发条款上限（DESIGN §6.2，防风控/群发）
-RECONCILE_PROMPT_INTERVAL_SECONDS = 2.0  # 补发间隔
-
-_META_BOOTSTRAPPED_PREFIX = "bootstrapped:"
-_META_TOS_ENABLED = "tos_enabled"
-
-
-class InterceptDecision(Enum):
-    """拦截器判定结果（DESIGN §6.3）。"""
-
-    PASS = "pass"
-    SWALLOW = "swallow"
-    PROMPT = "prompt"
-    HANDLE_AGREE = "handle_agree"
-    HANDLE_REJECT = "handle_reject"
-    RESET_LEFT = "reset_left"
-
-
-def parse_command_aliases(raw: str, fallback: str) -> tuple[str, ...]:
-    """把 "同意条款|接受条款" 解析为别名元组；空白回退默认名。"""
-    names = tuple(part.strip() for part in raw.split("|") if part.strip())
-    return names or (fallback,)
-
-
-def strip_wake_tokens(text: str, wake_prefixes: Sequence[str]) -> str:
-    """剥离前导 @ 提及（"@昵称 正文"）与唤醒前缀，循环至不动点。
-
-    容忍 "@Bot 同意条款"、"/同意条款"、"@Bot /同意条款" 等变体（DESIGN §6.2）。
-    裸 "@昵称"（无正文）原样返回——反正匹配不上命令名。
-    """
-    stripped = text.strip()
-    while True:
-        before = stripped
-        if stripped.startswith("@"):
-            _, sep, rest = stripped.partition(" ")
-            if sep and rest.strip():
-                stripped = rest.strip()
-        for prefix in wake_prefixes:
-            if prefix and stripped.startswith(prefix):
-                stripped = stripped[len(prefix) :].strip()
-        if stripped == before:
-            return stripped
-
-
-def match_tos_command(
-    text: str, commands: Sequence[str], wake_prefixes: Sequence[str]
-) -> bool:
-    """剥离唤醒变体后精确等于任一命令名才算命中（"同意条款啦" 不命中）。"""
-    return strip_wake_tokens(text, wake_prefixes) in tuple(commands)
-
-
-def decide_intercept(
-    status: str | None,
-    ready: bool,
-    enabled: bool,
-    text: str,
-    is_bot_admin: bool,
-    is_approver_cmd: bool,
-    is_at_or_wake: bool,
-    now: int,
-    last_prompt_at: int | None,
-    cooldown_min: int,
-    *,
-    agree_commands: Sequence[str] = ("同意条款",),
-    reject_commands: Sequence[str] = ("拒绝条款",),
-    allow_reject: bool = True,
-    wake_prefixes: Sequence[str] = ("/",),
-) -> InterceptDecision:
-    """DESIGN §6.3 拦截判定（纯函数，无副作用）。
-
-    显式白名单 {agreed, exempt, 无记录} 之外一律按 pending 处理（fail-closed）；
-    left 返回 RESET_LEFT，由调用方重置后按 pending 重判一次。
-    条款指令匹配先于管理员放行：管理员发同意指令应闭环处理而非放行。
-    """
-    if not ready:
-        return InterceptDecision.PASS  # 放行不计冷却，warning 由调用方记
-    if not enabled:
-        return InterceptDecision.PASS
-    if status is None or status in (STATUS_AGREED, STATUS_EXEMPT):
-        return InterceptDecision.PASS
-    if status == STATUS_LEFT:
-        return InterceptDecision.RESET_LEFT
-    if match_tos_command(text, agree_commands, wake_prefixes):
-        return InterceptDecision.HANDLE_AGREE
-    if allow_reject and match_tos_command(text, reject_commands, wake_prefixes):
-        return InterceptDecision.HANDLE_REJECT
-    if is_bot_admin:
-        return InterceptDecision.PASS
-    if is_approver_cmd:
-        return InterceptDecision.PASS
-    if is_at_or_wake:
-        if last_prompt_at is None or now - last_prompt_at >= cooldown_min * 60:
-            return InterceptDecision.PROMPT
-        return InterceptDecision.SWALLOW
-    return InterceptDecision.SWALLOW
-
-
-def collect_global_config_warnings(global_cfg: Mapping[str, Any]) -> list[str]:
-    """检测与本插件冲突的框架全局配置（DESIGN §16.1-16.3）。
-
-    initialize 时调用，返回的每条警告由 main 逐条 logger.warning。
-    键位实读确认：三项均在全局配置 platform_settings 组
-    （astrbot/core/config/default.py:67/94/97）。
-    """
-    warnings: list[str] = []
-    section = global_cfg.get("platform_settings")
-    ps: Mapping[str, Any] = section if isinstance(section, Mapping) else {}
-    if ps.get("enable_id_white_list") and ps.get("id_whitelist"):
-        warnings.append(
-            "全局白名单已启用且 id_whitelist 非空：好友申请/群邀请/未加白群的 notice "
-            "事件会被管道早期拦截，本插件审批与群事件功能将大面积失效（DESIGN §16.1）"
-        )
-    if ps.get("ignore_bot_self_message"):
-        warnings.append(
-            "platform_settings.ignore_bot_self_message 已开启：Bot 自身相关 notice"
-            "（入群/被踢/设撤管理员/禁言）会被丢弃，本插件 notice 域整体失效，"
-            "ToS 入群流程无法启动（DESIGN §16.2）"
-        )
-    if ps.get("empty_mention_waiting", True):
-        warnings.append(
-            "platform_settings.empty_mention_waiting 开启：裸 @Bot 由框架内置高优先级 "
-            "handler 处理，消息拦截器拦不住，已启用 on_llm_request 兜底，"
-            "仍建议关闭该配置（DESIGN §16.3）"
-        )
-    return warnings
-
+__all__ = [
+    "RECONCILE_PROMPT_INTERVAL_SECONDS",
+    "RECONCILE_PROMPT_LIMIT_PER_TICK",
+    "STATUS_AGREED",
+    "STATUS_EXEMPT",
+    "STATUS_LEFT",
+    "STATUS_PENDING",
+    "AdminsGetter",
+    "ClientGetter",
+    "InterceptDecision",
+    "TosService",
+    "collect_global_config_warnings",
+    "decide_intercept",
+    "match_tos_command",
+    "parse_command_aliases",
+    "strip_wake_tokens",
+]
 
 # ===================== TosService（副作用层） =====================
 
@@ -175,7 +75,7 @@ class _CacheEntry:
     last_prompt_at: int | None
 
 
-class TosService:
+class TosService(TosTickMixin):
     """ToS 状态机与副作用执行器（DESIGN §6）。
 
     - 内存缓存键 (group_id, self_id)；所有写路径经 _write_status 同步缓存与库。
@@ -719,283 +619,3 @@ class TosService:
                 deadline=self._deadline_from(ts), reminded=0, now=ts,
             )
         await self._audit("tos_left_self_heal", f"group:{gid}", {"self_id": sid}, ts)
-
-    # ---------------- 后台维护（DESIGN §6.2） ----------------
-
-    async def tick(self, now: int) -> None:
-        """每 300s 由 main._scheduler_loop 调度；tick 互斥防重入。
-
-        顺序：enabled 迁移重算 → 逐账号（自举/对账/enforce 转换/提醒/超时）
-        → enforce 回滚 → 数据保留清理。单账号异常不影响其他账号。
-        """
-        if self._tick_lock.locked():
-            return
-        async with self._tick_lock:
-            try:
-                await self._tick_enabled_transition(now)
-            except Exception:
-                logger.exception("ToS enabled 迁移重算异常")
-            prompts_left = RECONCILE_PROMPT_LIMIT_PER_TICK
-            accounts = await load_accounts_snapshot(self._store)
-            for self_id, platform_id in sorted(accounts.items()):
-                try:
-                    prompts_left = await self._tick_account(
-                        self_id, platform_id, now, prompts_left
-                    )
-                except Exception:
-                    logger.exception("账号 %s ToS 维护异常（下轮重试）", self_id)
-            try:
-                await self._tick_enforce_rollback(now)
-            except Exception:
-                logger.exception("enforce 回滚异常")
-            try:
-                purged = await self._store.purge_expired(self._cfg.retention, now=now)
-                if any(purged.values()):
-                    logger.info("数据保留清理：%s", purged)
-            except Exception:
-                logger.exception("数据保留清理异常")
-
-    async def _tick_enabled_transition(self, now: int) -> None:
-        """tos.enabled false→true：过期 pending 重算 deadline、reminded=0
-        （防批量误退群，DESIGN §6.1）。上次状态存 meta，跨重启可识别翻转。"""
-        current = "1" if self._cfg.tos.enabled else "0"
-        prev = await self._store.get_meta(_META_TOS_ENABLED)
-        if prev == "0" and current == "1":
-            for row in await self._store.list_tos(status=STATUS_PENDING):
-                if row.deadline is not None and row.deadline <= now:
-                    await self._write_status(
-                        row.group_id, row.self_id, STATUS_PENDING,
-                        expect=STATUS_PENDING,
-                        deadline=self._deadline_from(now), reminded=0, now=now,
-                    )
-        if prev != current:
-            await self._store.set_meta(_META_TOS_ENABLED, current)
-
-    async def _tick_account(
-        self, self_id: str, platform_id: str, now: int, prompts_left: int
-    ) -> int:
-        """单账号维护。get_group_list 失败 → 整轮跳过该账号
-        （防把"拉不到列表"误判成"全部退群"，DESIGN §6.2）。返回剩余补发额度。"""
-        client = self._client(platform_id)
-        if client is None:
-            logger.warning("平台 %s client 不可用，跳过账号 %s", platform_id, self_id)
-            return prompts_left
-        try:
-            groups = await client.call_action("get_group_list", self_id=int(self_id))
-        except Exception:
-            logger.warning("get_group_list 失败，跳过账号 %s 本轮维护", self_id)
-            return prompts_left
-        if not isinstance(groups, list):
-            logger.warning("get_group_list 返回非列表，跳过账号 %s", self_id)
-            return prompts_left
-        listed = {
-            str(g["group_id"]): texts.truncate_untrusted(
-                str(g.get("group_name", "")), texts.GROUP_NAME_LIMIT
-            )
-            for g in groups
-            if isinstance(g, dict) and "group_id" in g
-        }
-        if await self._store.get_meta(_META_BOOTSTRAPPED_PREFIX + self_id) is None:
-            await self._bootstrap_account(self_id, platform_id, listed, now)
-            return prompts_left  # 自举轮不做补发/提醒，下一轮接手
-        prompts_left = await self._reconcile_account(
-            self_id, platform_id, listed, now, prompts_left
-        )
-        if self._cfg.tos.enabled:
-            prompts_left = await self._enforce_convert(
-                self_id, platform_id, listed, now, prompts_left
-            )
-            await self._remind_and_timeout(self_id, now)
-        return prompts_left
-
-    async def _bootstrap_account(
-        self, self_id: str, platform_id: str, listed: dict[str, str], now: int
-    ) -> None:
-        """账号首次自举：所有群标 exempt（status_source=bootstrap），只补不覆盖；
-        meta 标记仅在 get_group_list 成功并处理完后写（DESIGN §6.2）。"""
-        for gid, gname in listed.items():
-            if await self._store.get_tos(gid, self_id) is None:
-                await self._write_status(
-                    gid, self_id, STATUS_EXEMPT, reset=True, platform_id=platform_id,
-                    group_name=gname, deadline=None, status_source="bootstrap", now=now,
-                )
-        await self._store.set_meta(_META_BOOTSTRAPPED_PREFIX + self_id, str(now))
-        await self._audit(
-            "tos_bootstrap", f"self:{self_id}", {"groups": len(listed)}, now
-        )
-
-    async def _reconcile_account(
-        self,
-        self_id: str,
-        platform_id: str,
-        listed: dict[str, str],
-        now: int,
-        prompts_left: int,
-    ) -> int:
-        """双向对账（DESIGN §6.2）：列表有库无 → pending 补发（限速）；
-        库有列表无 → left；审批群强制 exempt。"""
-        rows = {r.group_id: r for r in await self._store.list_tos(self_id=self_id)}
-        manage_group = str(self._cfg.approval.manage_group).strip()
-        for gid, gname in listed.items():
-            if gid in rows:
-                continue
-            if manage_group and gid == manage_group:
-                await self._write_status(
-                    gid, self_id, STATUS_EXEMPT, reset=True, platform_id=platform_id,
-                    group_name=gname, deadline=None, status_source="event", now=now,
-                )
-                continue
-            if prompts_left <= 0:
-                continue  # 超出本轮上限，留到下轮（防群发风控）
-            await self._write_status(
-                gid, self_id, STATUS_PENDING, reset=True, platform_id=platform_id,
-                group_name=gname, deadline=self._deadline_from(now),
-                status_source="event", now=now,
-            )
-            await self._audit(
-                "tos_reconcile_pending", f"group:{gid}", {"self_id": self_id}, now
-            )
-            if self._cfg.tos.enabled:
-                await self._send_prompt(platform_id, self_id, gid, gname)
-            prompts_left -= 1
-            await self._sleep(RECONCILE_PROMPT_INTERVAL_SECONDS)
-        for gid, row in rows.items():
-            if gid in listed or row.status == STATUS_LEFT:
-                continue
-            await self._write_status(
-                gid, self_id, STATUS_LEFT, expect=row.status, now=now
-            )
-            await self._audit(
-                "tos_reconcile_left", f"group:{gid}", {"self_id": self_id}, now
-            )
-        if (
-            manage_group
-            and manage_group in rows
-            and rows[manage_group].status == STATUS_PENDING
-        ):
-            await self._write_status(
-                manage_group, self_id, STATUS_EXEMPT, expect=STATUS_PENDING,
-                status_source="bootstrap", now=now,
-            )
-        return prompts_left
-
-    async def _enforce_convert(
-        self,
-        self_id: str,
-        platform_id: str,
-        listed: dict[str, str],
-        now: int,
-        prompts_left: int,
-    ) -> int:
-        """enforce_existing 开启：bootstrap 来源的 exempt 批量转 pending
-        （status_source=enforce、deadline 重新起算；审批群除外；共享限速）。"""
-        if not self._cfg.tos.enforce_existing:
-            return prompts_left
-        manage_group = str(self._cfg.approval.manage_group).strip()
-        for row in await self._store.list_tos(self_id=self_id, status=STATUS_EXEMPT):
-            if row.status_source != "bootstrap" or row.group_id == manage_group:
-                continue
-            if row.group_id not in listed:
-                continue  # 已不在群，交由对账置 left
-            if prompts_left <= 0:
-                break
-            ok = await self._write_status(
-                row.group_id, self_id, STATUS_PENDING, expect=STATUS_EXEMPT,
-                status_source="enforce", deadline=self._deadline_from(now),
-                reminded=0, now=now,
-            )
-            if not ok:
-                continue
-            await self._audit(
-                "tos_enforce_pending", f"group:{row.group_id}",
-                {"self_id": self_id}, now,
-            )
-            await self._send_prompt(platform_id, self_id, row.group_id, row.group_name)
-            prompts_left -= 1
-            await self._sleep(RECONCILE_PROMPT_INTERVAL_SECONDS)
-        return prompts_left
-
-    async def _tick_enforce_rollback(self, now: int) -> None:
-        """enforce_existing 关闭 → status_source=enforce 且仍 pending 的行回滚 exempt
-        （status_source 置回 bootstrap，再次开启可重新转换；DESIGN §6.2 防丢群）。
-        安全回滚不受 tos.enabled 影响，恒执行。"""
-        if self._cfg.tos.enforce_existing:
-            return
-        for row in await self._store.list_tos(status=STATUS_PENDING):
-            if row.status_source != "enforce":
-                continue
-            if await self._write_status(
-                row.group_id, row.self_id, STATUS_EXEMPT, expect=STATUS_PENDING,
-                status_source="bootstrap", now=now,
-            ):
-                await self._audit(
-                    "tos_enforce_rollback", f"group:{row.group_id}",
-                    {"self_id": row.self_id}, now,
-                )
-
-    async def _remind_and_timeout(self, self_id: str, now: int) -> None:
-        """提醒与超时退群（仅 tos.enabled 时由 _tick_account 调用；DESIGN §6.2）。"""
-        remind_hours = self._cfg.tos.remind_before_hours
-        for row in await self._store.list_tos(self_id=self_id, status=STATUS_PENDING):
-            if row.deadline is None:
-                continue  # timeout_hours<=0 → 永不超时
-            if now >= row.deadline:
-                if self._cfg.tos.auto_leave_on_timeout:
-                    await self._timeout_leave(row, now)
-                continue
-            if (
-                remind_hours > 0
-                and not row.reminded
-                and row.deadline - now <= remind_hours * 3600
-            ):
-                await self._send_reminder(row, now)
-
-    async def _send_reminder(self, row: TosRow, now: int) -> None:
-        remaining = max((row.deadline - now) // 3600, 1) if row.deadline else 0
-        text = self._render(
-            "tos_reminder",
-            group_name=row.group_name or row.group_id,
-            agree_command=self._agree_commands()[0],
-            remaining_hours=remaining,
-        )
-        if await self._send_group(row.platform_id, row.self_id, row.group_id, text):
-            await self._write_status(
-                row.group_id, row.self_id, STATUS_PENDING, expect=STATUS_PENDING,
-                reminded=1, now=now,
-            )
-
-    async def _timeout_leave(self, row: TosRow, now: int) -> None:
-        """超时退群：锁内复查仍 pending → 发最后提醒 → 退群成功 → CAS 置 left
-        （同意先落库则本次作废，DESIGN §4.3/§6.2）。"""
-        group_name = ""
-        async with self._lock_for(row.group_id, row.self_id):
-            fresh = await self._store.get_tos(row.group_id, row.self_id)
-            if fresh is None or fresh.status != STATUS_PENDING:
-                return  # 同意先落库 → 退群作废
-            await self._send_group(
-                fresh.platform_id, row.self_id, row.group_id,
-                self._render(
-                    "tos_timeout_leave",
-                    group_name=fresh.group_name or row.group_id,
-                    timeout_hours=self._cfg.tos.timeout_hours,
-                ),
-            )
-            if not await self._leave_group(fresh.platform_id, row.self_id, row.group_id):
-                logger.warning(
-                    "超时退群失败：group=%s，保持 pending 下轮重试", row.group_id
-                )
-                return
-            if not await self._write_status(
-                row.group_id, row.self_id, STATUS_LEFT, expect=STATUS_PENDING, now=now
-            ):
-                return
-            await self._audit(
-                "tos_timeout_leave", f"group:{row.group_id}",
-                {"self_id": row.self_id}, now,
-            )
-            group_name = fresh.group_name or row.group_id
-        if self._cfg.notice.on_group_increase:
-            await self._notifier.send_admin(
-                f"群 {group_name}（{row.group_id}）条款超时未同意，已自动退群",
-                category="tos",
-            )
