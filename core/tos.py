@@ -618,3 +618,36 @@ class TosService(TosTickMixin):
                 deadline=self._deadline_from(ts), reminded=0, now=ts,
             )
         await self._audit("tos_left_self_heal", f"group:{gid}", {"self_id": sid}, ts)
+
+    async def mark_left(
+        self,
+        group_id: str,
+        self_id: str,
+        *,
+        operator: str,
+        source: str,
+        now: int | None = None,
+    ) -> bool:
+        """外部已成功退群后把状态落 left（DESIGN §17.6 退群提议批准路径）。
+
+        与 set_status_webui("leave") 的区别：**不**代为调用退群 API，也不硬编码
+        webui: 前缀——退群由调用方（ProposalService 经 RosterService）执行，
+        本方法只负责状态收敛与审计留痕，operator/source 据实记录。
+        """
+        ts = int(time.time()) if now is None else now
+        gid, sid = str(group_id), str(self_id)
+        async with self._lock_for(gid, sid):
+            row = await self._store.get_tos(gid, sid)
+            if row is None:
+                return False
+            if row.status == STATUS_LEFT:
+                return True
+            ok = await self._write_status(
+                gid, sid, STATUS_LEFT, expect=row.status, now=ts
+            )
+        if ok:
+            await self._audit(
+                "tos_left", f"group:{gid}", {"self_id": sid}, ts,
+                operator=operator, source=source,
+            )
+        return ok

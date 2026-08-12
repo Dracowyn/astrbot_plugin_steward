@@ -30,7 +30,17 @@ ClientGetter = Callable[[str], Any]
 
 KIND_FRIEND = "friend"
 KIND_GROUP_INVITE = "group_invite"
-KIND_TEXTS: dict[str, str] = {KIND_FRIEND: "好友申请", KIND_GROUP_INVITE: "群邀请"}
+KIND_LEAVE_GROUP = "leave_group"
+KIND_MUTE_USER = "mute_user"
+PROPOSAL_KINDS: tuple[str, ...] = (KIND_LEAVE_GROUP, KIND_MUTE_USER)
+REQUEST_KINDS: tuple[str, ...] = (KIND_FRIEND, KIND_GROUP_INVITE)
+
+KIND_TEXTS: dict[str, str] = {
+    KIND_FRIEND: "好友申请",
+    KIND_GROUP_INVITE: "群邀请",
+    KIND_LEAVE_GROUP: "退群提议",
+    KIND_MUTE_USER: "屏蔽提议",
+}
 ACTION_TEXTS: dict[str, str] = {"approve": "同意", "reject": "拒绝", "block": "拉黑"}
 DECIDE_WORDS: dict[str, str] = {"同意": "approve", "拒绝": "reject", "拉黑": "block"}
 
@@ -134,6 +144,9 @@ class ApprovalService:
         # BlacklistService，由 main.__init__ 注入（避免构造环）；
         # 未注入时 decide(block)/熔断记 error 并跳过连带拉黑。
         self.blacklist: Any = None
+        # ProposalService，由 main.initialize 注入（避免构造环，DESIGN §17.6）；
+        # 未注入时提议类 kind 的 _call_set_request 记 error 并返回失败文案。
+        self.proposal_executor: Any = None
 
     async def close(self) -> None:
         """取消挂起的延迟任务（terminate 生命周期，DESIGN §4.3）。"""
@@ -273,6 +286,8 @@ class ApprovalService:
 
     async def _call_set_request(self, row: RequestRow, approve: bool, reason: str) -> str | None:
         """用行内 self_id 调 set_*_request（§7.2）；成功返回 None，失败返回原因。"""
+        if row.kind in PROPOSAL_KINDS:
+            return await self._execute_proposal(row, approve)
         client = self._client_getter(row.self_id)
         if client is None:
             return f"账号 {row.self_id} 不在线"
@@ -298,8 +313,23 @@ class ApprovalService:
             logger.error("set_*_request 失败：request_id=%s err=%s", row.id, exc)
             return str(exc)
 
+    async def _execute_proposal(self, row: RequestRow, approve: bool) -> str | None:
+        """自主决策提议的执行分流（DESIGN §17.6）。
+
+        提议没有 OneBot flag，绝不能落进 set_*_request 分支——那会向协议端发出
+        一个空 flag 的审批调用。执行器由 main 注入（ProposalService）。
+        """
+        if self.proposal_executor is None:
+            logger.error("ApprovalService.proposal_executor 未注入：request_id=%s", row.id)
+            return "提议执行器未装配，请检查插件装配顺序"
+        return await self.proposal_executor.execute(row, approve)
+
     def _request_target(self, row: RequestRow) -> str:
         if row.kind == KIND_FRIEND:
+            return f"user:{row.user_id}"
+        if row.kind == KIND_LEAVE_GROUP:
+            return f"group:{row.group_id}"
+        if row.kind == KIND_MUTE_USER:
             return f"user:{row.user_id}"
         return f"group:{row.group_id}(inviter:{row.user_id})"
 
@@ -337,7 +367,10 @@ class ApprovalService:
         if now > claimed.expires_at:
             await self._store.finalize_request(request_id, "expired", "认领时已过期", now=now)
             return f"审批 #{request_id} 已过期（flag 失效），未执行任何操作。"
-        if self._client_getter(claimed.self_id) is None:
+        if (
+            claimed.kind != KIND_MUTE_USER
+            and self._client_getter(claimed.self_id) is None
+        ):
             await self._store.finalize_request(request_id, "pending", "", now=now)
             return f"账号 {claimed.self_id} 当前不在线，审批 #{request_id} 已放回待审，稍后再试。"
         error = await self._call_set_request(claimed, action == "approve", reason)
@@ -381,7 +414,7 @@ class ApprovalService:
         )
         if action == "block":
             await self._block_request_target(row, operator, reason)
-        if action == "reject":
+        if action == "reject" and row.kind in REQUEST_KINDS:
             await self._maybe_auto_block(row.user_id)
         if (
             action == "approve"
@@ -389,19 +422,26 @@ class ApprovalService:
             and self._cfg.approval.notify_applicant
         ):
             await self._schedule_welcome(row)
-        target = row.nickname or row.user_id if row.kind == KIND_FRIEND else row.group_id
+        if row.kind == KIND_FRIEND:
+            target = row.nickname or row.user_id
+        elif row.kind == KIND_MUTE_USER:
+            target = row.user_id
+        else:
+            target = row.group_id
         return f"审批 #{row.id} 已{action_text}（{KIND_TEXTS[row.kind]}：{target}）。"
 
     async def _block_request_target(self, row: RequestRow, operator: str, reason: str) -> None:
         """拉黑 = 拒绝 + 黑名单（source=approval，§7.2）。
 
-        好友申请拉黑申请人；群邀请拉黑目标群（邀请人可另用「拉黑用户」处理）。
+        好友申请拉黑申请人；群邀请拉黑目标群（邀请人可另用「拉黑用户」处理）；
+        退群提议拉黑目标群（比批准更强的升级处置，效果覆盖退群提议本身，语义自洽）；
+        屏蔽提议拉黑目标用户（比批准更强的升级处置）。
         """
         if self.blacklist is None:
             logger.error("ApprovalService.blacklist 未注入，跳过连带拉黑：request_id=%s", row.id)
             return
         block_reason = reason or f"审批 #{row.id} 拉黑"
-        if row.kind == KIND_FRIEND:
+        if row.kind in (KIND_FRIEND, KIND_MUTE_USER):
             await self.blacklist.block_user(row.user_id, block_reason, operator, "approval")
         else:
             await self.blacklist.block_group(row.group_id or "", block_reason, operator, "approval")
@@ -453,6 +493,9 @@ class ApprovalService:
         now = self._clock()
         lines = [f"待审申请（第 {page} 页）："]
         for row in rows:
+            if row.kind in PROPOSAL_KINDS:
+                lines.append(self._describe_proposal(row))
+                continue
             remaining = max(int((row.expires_at - now) // 3600), 0)
             body = f"#{row.id} {KIND_TEXTS[row.kind]} {row.nickname or '未知'}（{row.user_id}）"
             if row.kind == KIND_GROUP_INVITE:
@@ -460,6 +503,12 @@ class ApprovalService:
             lines.append(f"{body}，剩余 {remaining} 小时")
         lines.append("回复「审批 同意/拒绝/拉黑 <编号> [理由]」处理。")
         return "\n".join(lines)
+
+    def _describe_proposal(self, row: RequestRow) -> str:
+        """提议行的渲染委托给 ProposalService（未注入时的兜底占位）。"""
+        if self.proposal_executor is None:
+            return f"#{row.id} {KIND_TEXTS[row.kind]}"
+        return self.proposal_executor.describe(row)
 
     async def expire_stale(self) -> int:
         """把已过 expires_at 的 pending 批量置 expired（§7.2 后台任务入口）。"""

@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from core.approval import (
+    KIND_LEAVE_GROUP,
+    KIND_MUTE_USER,
+    KIND_TEXTS,
     ApprovalService,
     AutoDecision,
     auto_decide,
@@ -125,6 +127,21 @@ class FakeBlacklist:
     async def block_group(self, group_id: str, reason: str, operator: str, source: str) -> str:
         self.blocked_groups.append(group_id)
         return f"已拉黑群 {group_id}"
+
+
+class FakeExecutor:
+    """ProposalService 替身：只记录 decide() 路由是否正确到达（Task 5 集成用例）。"""
+
+    def __init__(self, result: str | None = None) -> None:
+        self.calls: list[tuple] = []
+        self.result = result
+
+    async def execute(self, row, approve: bool) -> str | None:
+        self.calls.append((row, approve))
+        return self.result
+
+    def describe(self, row) -> str:
+        return f"#{row.id} 描述"
 
 
 @pytest.fixture
@@ -449,3 +466,96 @@ def test_update_approvers() -> None:
     original = ["10001"]
     update_approvers(original, "add", "10002")
     assert original == ["10001"]  # 不修改入参（不可变约定）
+
+
+# ---------------- 提议域集成（DESIGN §17.6 / Task 5） ----------------
+
+
+def test_kind_texts_cover_proposal_kinds() -> None:
+    assert KIND_TEXTS[KIND_LEAVE_GROUP] == "退群提议"
+    assert KIND_TEXTS[KIND_MUTE_USER] == "屏蔽提议"
+
+
+async def _queue_proposal(store, *, kind: str, group_id=None, user_id: str = "") -> int:
+    return await store.insert_request(
+        kind=kind, flag="", user_id=user_id, nickname="", group_id=group_id,
+        group_name="测试群" if group_id else "", comment="话题不合适",
+        self_id="111", platform_id="aiocqhttp", expires_at=2_000_000_000,
+    )
+
+
+async def test_decide_routes_proposal_to_executor(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+    executor = FakeExecutor()
+    svc.proposal_executor = executor
+
+    result = await svc.decide(rid, "approve", "10001", "command")
+
+    assert "同意" in result
+    assert len(executor.calls) == 1
+    row, approve = executor.calls[0]
+    assert row.id == rid and approve is True
+    assert "set_group_add_request" not in dict(client.calls)
+
+
+async def test_decide_proposal_without_executor_fails_cleanly(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+
+    result = await svc.decide(rid, "approve", "10001", "command")
+
+    assert "未装配" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "failed"
+
+
+async def test_decide_mute_proposal_skips_online_check(store) -> None:
+    svc, _ = _make_service(store, None)  # client_getter 恒返回 None
+    rid = await _queue_proposal(store, kind=KIND_MUTE_USER, user_id="30003")
+    executor = FakeExecutor(result=None)
+    svc.proposal_executor = executor
+
+    await svc.decide(rid, "approve", "10001", "command")
+
+    row = await store.get_request(rid)
+    assert row is not None and row.status != "pending"
+    assert len(executor.calls) == 1
+
+
+async def test_decide_leave_proposal_still_requires_online(store) -> None:
+    svc, _ = _make_service(store, None)  # client_getter 恒返回 None
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+    executor = FakeExecutor()
+    svc.proposal_executor = executor
+
+    result = await svc.decide(rid, "approve", "10001", "command")
+
+    assert "不在线" in result
+    row = await store.get_request(rid)
+    assert row is not None and row.status == "pending"
+    assert executor.calls == []
+
+
+async def test_reject_proposal_does_not_trigger_auto_block(store) -> None:
+    cfg = StewardConfig({"approval": {"auto_block_after_rejects": 1}})
+    client = FakeClient()
+    svc, _ = _make_service(store, client, cfg=cfg)
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+    svc.proposal_executor = FakeExecutor(result=None)
+
+    await svc.decide(rid, "reject", "10001", "command")
+
+    assert svc.blacklist.blocked_users == []
+
+
+async def test_list_pending_text_renders_proposals(store) -> None:
+    client = FakeClient()
+    svc, _ = _make_service(store, client)
+    await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+
+    text = await svc.list_pending_text()
+
+    assert "退群提议" in text
