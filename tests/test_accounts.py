@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from core.accounts import AccountRegistry
+from core.accounts import AccountRegistry, load_accounts_snapshot
 from core.store import Store
 
 
@@ -66,3 +66,18 @@ async def test_corrupt_meta_json_falls_back_to_empty(store: Store, caplog) -> No
     assert any("accounts" in r.getMessage() for r in caplog.records)
     await reg.register("10001", "aiocqhttp")  # 损坏后仍可正常登记
     assert await reg.get_platform_id("10001") == "aiocqhttp"
+
+
+async def test_load_accounts_snapshot_reads_fresh(store: Store) -> None:
+    assert await load_accounts_snapshot(store) == {}
+    reg = AccountRegistry(store)
+    await reg.register("10001", "aiocqhttp")
+    # 快照每次直读 meta，不经实例缓存（后台任务用，DESIGN §4.2）
+    assert await load_accounts_snapshot(store) == {"10001": "aiocqhttp"}
+
+
+async def test_load_accounts_snapshot_corrupt_falls_back(store: Store, caplog) -> None:
+    await store.set_meta("accounts", "{not json")
+    with caplog.at_level(logging.WARNING):
+        assert await load_accounts_snapshot(store) == {}
+    assert any("accounts" in r.getMessage() for r in caplog.records)

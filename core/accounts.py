@@ -19,6 +19,27 @@ logger = logging.getLogger(__name__)
 _META_KEY = "accounts"
 
 
+async def load_accounts_snapshot(store: Store) -> dict[str, str]:
+    """读取 meta.accounts 的一次性快照（每次直读，无内存缓存）。
+
+    供后台任务每轮取最新账号集合（DESIGN §4.2 自举/对账以注册表为准），
+    避免与主 AccountRegistry 实例的内存缓存形成双缓存失同步。
+    内容损坏时回退空表并告警（不炸后台任务）。
+    """
+    raw = await store.get_meta(_META_KEY)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("meta.accounts 内容损坏（非法 JSON），按空表处理")
+        return {}
+    if not isinstance(parsed, dict):
+        logger.warning("meta.accounts 内容不是 JSON 对象，按空表处理")
+        return {}
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
 class AccountRegistry:
     def __init__(self, store: Store) -> None:
         self._store = store
@@ -47,16 +68,5 @@ class AccountRegistry:
         """惰性加载 + 内存缓存；meta 内容损坏时回退空表并告警（不炸注册流程）。"""
         if self._cache is not None:
             return self._cache
-        raw = await self._store.get_meta(_META_KEY)
-        data: dict[str, str] = {}
-        if raw:
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    data = {str(k): str(v) for k, v in parsed.items()}
-                else:
-                    logger.warning("meta.accounts 内容不是 JSON 对象，已重置为空表")
-            except json.JSONDecodeError:
-                logger.warning("meta.accounts 内容损坏（非法 JSON），已重置为空表")
-        self._cache = data
-        return data
+        self._cache = await load_accounts_snapshot(self._store)
+        return self._cache
