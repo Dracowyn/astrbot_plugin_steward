@@ -181,6 +181,80 @@ def test_terminate_shuts_down_tos_and_cancels_tasks() -> None:
     assert "return_exceptions=True" in src
 
 
+def test_terminate_guards_each_cleanup_step() -> None:
+    """M-terminate：initialize 早期失败时 self.tos/self.risk 可能未装配，
+    任一清理项抛异常不得跳过其余项——逐项 getattr 守卫 + try/except。"""
+    src = _src("terminate")
+    assert "getattr(self, 'tos', None)" in src  # ast.unparse 归一为单引号
+    assert src.count("try:") >= 3  # tos / 域服务 close / store.close 各自兜底
+    assert "await self.store.close()" in src  # 关库仍在最后独立执行
+
+
+# ---------------- HIGH-1：分流器 stop 决定权收敛回 _on_notice ----------------
+
+
+def _find_notice_branch() -> ast.If:
+    for node in ast.walk(FUNCS["on_raw_event"]):
+        if isinstance(node, ast.If) and "NoticeEvent" in ast.unparse(node.test):
+            return node
+    raise AssertionError("on_raw_event 缺少 NoticeEvent 分支")
+
+
+def test_high1_notice_branch_delegates_stop_to_on_notice() -> None:
+    branch = _find_notice_branch()
+    branch_src = ast.unparse(branch)
+    assert "_notice_handler(parsed, event)" in branch_src
+    # notice 分支不得无条件 stop_event——否则 should_consume=False 的 notice 也被
+    # stop，priority=20000 抢先静默下线其他插件的群成员事件（HIGH-1）。
+    assert "stop_event" not in branch_src
+
+
+def test_high1_on_notice_stops_only_when_consumed() -> None:
+    src = _src("_on_notice")
+    assert "should_consume" in src  # 消费判定
+    assert "stop_event" in src      # 命中才 stop（条件式）
+
+
+# ---------------- HIGH-3：_send_notice 据实回传投递结果 ----------------
+
+
+def test_high3_send_notice_honors_send_message_result() -> None:
+    src = _src("_send_notice")
+    # 捕获 send_message 返回值并据实判定，而非恒 return True（框架找不到平台时
+    # 返回 False 不抛异常，恒 True 会让 Notifier 降级链首目标误判送达）。
+    assert "ok = await self.context.send_message" in src
+    assert "if ok:" in src
+    assert "return False" in src
+
+
+# ---------------- HIGH-4：账号注册表在每条群消息幂等登记 + 启动探测 ----------------
+
+
+def test_high4_registers_account_in_tos_gate() -> None:
+    assert "await self._register_account(event)" in _src("_tos_gate_inner")
+
+
+def test_high4_register_account_swallows_exceptions() -> None:
+    body = _body_without_docstring(FUNCS["_register_account"])
+    assert len(body) == 1 and isinstance(body[0], ast.Try)  # 整体 try：异常吞掉不外抛
+
+
+def test_high4_initialize_probes_online_accounts() -> None:
+    assert "await self._probe_online_accounts()" in _src("initialize")
+    src = _src("_probe_online_accounts")
+    assert "platform_manager" in src
+    assert "aiocqhttp" in src
+    assert "register" in src
+
+
+# ---------------- HIGH-6：steward_decide_request 回 LLM 前包裹不可信文本 ----------------
+
+
+def test_high6_decide_request_wraps_untrusted() -> None:
+    src = _src("steward_decide_request")
+    assert "wrap_untrusted" in src  # decide() 回执含申请人可控 nickname，须定界包裹
+
+
 # ---------------- 指令与占位符 ----------------
 
 

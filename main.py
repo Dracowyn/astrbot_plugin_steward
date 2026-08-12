@@ -128,6 +128,7 @@ class Steward(Star):
         await self.store.open(data_dir / "steward.db")
         for self_id, platform_id in await self.accounts.list_accounts():
             self._platform_by_self[self_id] = platform_id
+        await self._probe_online_accounts()
         self._spawn_bg(self._expire_sweep_loop())
         # ---- ToS 域装配（Plan 3）----
         self.tos = TosService(
@@ -163,18 +164,35 @@ class Steward(Star):
         self._register_web_api()
 
     async def terminate(self) -> None:
-        """插件禁用/重载：停 ToS/风控域与后台任务、冲刷通知缓冲，最后关库。"""
+        """插件禁用/重载：停 ToS/风控域与后台任务、冲刷通知缓冲，最后关库。
+
+        逐项独立容错（M-terminate）：initialize 若在早期失败（如 store.open 抛错），
+        self.tos/self.risk 等域服务可能尚未装配；任一清理项抛异常都不得跳过其余
+        项，否则热重载会残留后台任务与未关闭的数据库连接。
+        """
         # ---- ToS 域清理（Plan 3，DESIGN §4.3）----
-        self.tos.shutdown()  # 置就绪标志 False：残留调用立即按"缓存未就绪"放行
+        if getattr(self, "tos", None) is not None:
+            try:
+                self.tos.shutdown()  # 置就绪标志 False：残留调用立即按"缓存未就绪"放行
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("ToS 域关闭失败：%s", exc)
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
         self._bg_tasks.clear()
-        await self.approval.close()
-        await self.risk.close()
-        await self.notifier.close()
-        await self.store.close()
+        for name in ("approval", "risk", "notifier"):
+            service = getattr(self, name, None)
+            if service is None:
+                continue
+            try:
+                await service.close()
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("%s 域清理失败：%s", name, exc)
+        try:
+            await self.store.close()
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("关库失败：%s", exc)
 
     def _spawn_bg(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -212,16 +230,26 @@ class Steward(Star):
             return None
 
     async def _send_notice(self, target_type: str, target_id: str, text: str) -> bool:
-        """Notifier 的 send_func：构造 session 串逐平台投递，任一成功即 True。"""
+        """Notifier 的 send_func：构造 session 串逐平台投递，任一成功即 True。
+
+        context.send_message 找不到匹配平台时返回 False 而非抛异常（框架
+        context.py:508-571）。必须据实回传：恒返回 True 会让 Notifier 的三级
+        降级链（审批群→审批员→管理员）在首个不可达目标上误判"已送达"而提前
+        return，通知静默蒸发且不记 error（HIGH-3）。返回 falsy 时继续尝试下一
+        平台，全部落空才 return False，让降级链接手下一目标。
+        """
         message_type = "GroupMessage" if target_type == "group" else "FriendMessage"
         platform_ids = list(dict.fromkeys(self._platform_by_self.values())) or ["aiocqhttp"]
         for platform_id in platform_ids:
             session = f"{platform_id}:{message_type}:{target_id}"
             try:
-                await self.context.send_message(session, MessageChain().message(text))
-                return True
+                ok = await self.context.send_message(session, MessageChain().message(text))
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("通知投递失败：session=%s err=%s", session, exc)
+                continue
+            if ok:
+                return True
+            self.logger.warning("通知投递未匹配平台：session=%s", session)
         return False
 
     # ---------------- 原始事件分流器（DESIGN §4.1 第 1 条） ----------------
@@ -243,8 +271,10 @@ class Steward(Star):
             if isinstance(parsed, NoticeEvent):
                 if self._notice_handler is None:
                     return  # Plan 4 注入前不消费 notice，也不 stop
+                # stop 决定权完全收敛回 _on_notice：should_consume 命中才 stop，
+                # 未消费的 notice（他人进退群/被踢/被设管理员等）不 stop——否则
+                # priority=20000 会抢先静默下线其他插件的群成员事件（HIGH-1，§4.1）。
                 await self._notice_handler(parsed, event)
-                event.stop_event()
                 return
             await self.approval.handle_request(
                 parsed, str(event.get_self_id()), event.get_platform_id()
@@ -254,11 +284,59 @@ class Steward(Star):
             self.logger.error("分流器异常（事件已放行）：%s", exc, exc_info=True)
 
     async def _register_account(self, event: AstrMessageEvent) -> None:
-        """账号注册表：首次见到即登记（DESIGN §4.2）。"""
-        self_id = str(event.get_self_id())
-        platform_id = event.get_platform_id()
-        self._platform_by_self[self_id] = platform_id
-        await self.accounts.register(self_id, platform_id)
+        """账号注册表：每条经本插件的事件都幂等登记（DESIGN §4.2 / HIGH-4）。
+
+        幂等（AccountRegistry.register 相同映射不写库）、异常吞掉、不外抛——
+        本方法在高频必经点（分流器 on_raw_event 与 ToS 拦截器 _tos_gate_inner）
+        被调用，登记失败绝不能阻断消息处理，也不该污染上层兜底日志。
+        """
+        try:
+            self_id = str(event.get_self_id())
+            platform_id = event.get_platform_id()
+            if not self_id or not platform_id:
+                return
+            self._platform_by_self[self_id] = platform_id
+            await self.accounts.register(self_id, platform_id)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("账号登记失败（已忽略）：%s", exc)
+
+    async def _probe_online_accounts(self) -> None:
+        """initialize 主动探测：把已连接的 aiocqhttp 账号提前登记进注册表（HIGH-4）。
+
+        全新部署在收到第一条群消息/notice 前注册表为空，_get_client 恒返回
+        None（群/好友列表、审批执行、抽查、WebUI 账号选择器全不可用）。这里对
+        在线 aiocqhttp 实例做一次 best-effort 探测提前 seeding；反向 WebSocket
+        尚未连上时探测不到属正常，之后第一条群消息经 _tos_gate_inner 仍会自愈，
+        因此本探测只加速、不作为正确性依赖（DESIGN §4.2 以持久化注册表为准）。
+        """
+        try:
+            manager = getattr(self.context, "platform_manager", None)
+            insts = list(getattr(manager, "platform_insts", None) or [])
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("枚举平台实例失败，跳过账号探测：%s", exc)
+            return
+        for inst in insts:
+            try:
+                meta = inst.meta()
+                if getattr(meta, "name", "") != "aiocqhttp":
+                    continue  # meta().name 为适配器类型；meta().id 才是实例 platform_id
+                platform_id = str(getattr(meta, "id", "") or "")
+                if not platform_id:
+                    continue
+                client = inst.get_client()
+                # 反向 WS 的 _wsr_api_clients 以 self_id 为键，即当前已连接的账号；
+                # 全程 getattr 守卫，取不到就静默降级，不使插件正确性依赖此私有结构。
+                api_clients = getattr(client, "_wsr_api_clients", None)
+                self_ids = list(api_clients.keys()) if isinstance(api_clients, dict) else []
+                for raw_self_id in self_ids:
+                    self_id = str(raw_self_id)
+                    if not self_id.isdigit():
+                        continue  # 过滤 "*" 等通配 self_id
+                    self._platform_by_self[self_id] = platform_id
+                    await self.accounts.register(self_id, platform_id)
+                    self.logger.info("探测到在线账号 %s@%s，已登记", self_id, platform_id)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("探测平台实例账号失败（跳过）：%s", exc)
 
     # ---------------- 指令公共小工具 ----------------
 
@@ -615,6 +693,9 @@ class Steward(Star):
     async def _tos_gate_inner(self, event: AstrMessageEvent) -> None:
         if extract_post_type(event.message_obj.raw_message) != "message":
             return  # notice/request 被适配器标为 GROUP_MESSAGE，不归拦截器管（§4.1）
+        # HIGH-4：每条群消息幂等登记账号——全新部署收到首条群消息即自愈，
+        # 无需等到第一条 notice 才让 _get_client / WebUI 账号选择器可用。
+        await self._register_account(event)
         group_id = str(event.get_group_id() or "")
         if not group_id:
             return
@@ -1009,6 +1090,8 @@ class Steward(Star):
         if (denial := self._llm_guard(event)) is not None:
             return denial
         group_id = group_id.strip()
+        if self.blacklist.is_protected_group(group_id):
+            return f"{group_id} 是审批群 manage_group，禁止拉黑（防自锁）。"
         self_id = str(event.get_self_id())
         group_name = (await self._group_names(self_id)).get(group_id, "")
         prompt = llm_tools.build_block_group_confirm_text(group_id, group_name, reason)
@@ -1113,4 +1196,7 @@ class Steward(Star):
                 return llm_tools.CONFIRM_BUSY_TEXT
             if not confirmed:
                 return "已取消。"
-        return await self.approval.decide(int(request_id), normalized, operator, "llm", reason)
+        result = await self.approval.decide(int(request_id), normalized, operator, "llm", reason)
+        # decide() 回执含 row.nickname/decided_by（申请人可控，仅 truncate 未定界）——
+        # 回灌 LLM 前与 5 个查询类工具一致做截断+定界+警示（HIGH-6，DESIGN §11）。
+        return llm_tools.wrap_untrusted(result)
