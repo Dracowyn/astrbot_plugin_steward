@@ -7,10 +7,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+
+from . import texts
+from .store import Store, TosRow
 
 logger = logging.getLogger(__name__)
 
@@ -139,3 +147,344 @@ def collect_global_config_warnings(global_cfg: Mapping[str, Any]) -> list[str]:
             "仍建议关闭该配置（DESIGN §16.3）"
         )
     return warnings
+
+
+# ===================== TosService（副作用层） =====================
+
+ClientGetter = Callable[[str], Any]
+"""platform_id -> OneBot client（鸭子类型：await client.call_action(...)）或 None。"""
+
+AdminsGetter = Callable[[], Sequence[str]]
+"""返回 Bot 全局管理员 ID 列表（main 绑定读全局配置 admins_id 的闭包）。"""
+
+
+_UNSET: Any = object()
+"""哨兵：区分“参数未传”与“显式传 None”（deadline 可以合法地是 None）。"""
+
+
+@dataclass(frozen=True)
+class _CacheEntry:
+    status: str
+    last_prompt_at: int | None
+
+
+class TosService:
+    """ToS 状态机与副作用执行器（DESIGN §6）。
+
+    - 内存缓存键 (group_id, self_id)；所有写路径经 _write_status 同步缓存与库。
+    - 状态迁移 CAS + per-group asyncio.Lock（DESIGN §4.3）。
+    - 平台调用经 client_getter 注入；本模块不 import astrbot。
+    """
+
+    def __init__(
+        self,
+        store: Store,
+        cfg: Any,
+        notifier: Any,
+        client_getter: ClientGetter,
+        admins_getter: AdminsGetter,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._store = store
+        self._cfg = cfg
+        self._notifier = notifier
+        self._client = client_getter
+        self._admins = admins_getter
+        self._sleep = sleep
+        self._ready = False
+        self._cache: dict[tuple[str, str], _CacheEntry] = {}
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._tick_lock = asyncio.Lock()
+
+    # ---------------- 就绪与缓存 ----------------
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    def shutdown(self) -> None:
+        """terminate 时调用：置就绪标志 False（防热重载后旧任务残留，DESIGN §4.3）。"""
+        self._ready = False
+
+    async def load_cache(self) -> None:
+        """全表加载缓存（initialize 时调用；DESIGN §6.3）。"""
+        rows = await self._store.list_tos()
+        self._cache = {
+            (r.group_id, r.self_id): _CacheEntry(r.status, r.last_prompt_at)
+            for r in rows
+        }
+        self._ready = True
+
+    def get_cached(self, group_id: str, self_id: str) -> str | None:
+        entry = self._cache.get((str(group_id), str(self_id)))
+        return entry.status if entry else None
+
+    async def list_status(
+        self, self_id: str | None = None, status: str | None = None
+    ) -> list[TosRow]:
+        return await self._store.list_tos(self_id=self_id, status=status)
+
+    def intercept(
+        self,
+        group_id: str,
+        self_id: str,
+        text: str,
+        *,
+        is_bot_admin: bool,
+        is_approver_cmd: bool,
+        is_at_or_wake: bool,
+        now: int,
+        wake_prefixes: Sequence[str],
+    ) -> InterceptDecision:
+        """decide_intercept 的薄包装：读缓存与配置拼参数（main 不碰判定逻辑）。"""
+        entry = self._cache.get((str(group_id), str(self_id)))
+        return decide_intercept(
+            entry.status if entry else None,
+            self._ready,
+            self._cfg.tos.enabled,
+            text,
+            is_bot_admin,
+            is_approver_cmd,
+            is_at_or_wake,
+            now,
+            entry.last_prompt_at if entry else None,
+            self._cfg.tos.prompt_cooldown_minutes,
+            agree_commands=self._agree_commands(),
+            reject_commands=self._reject_commands(),
+            allow_reject=self._cfg.tos.allow_reject_command,
+            wake_prefixes=wake_prefixes,
+        )
+
+    # ---------------- 统一写路径（DESIGN §6.3 缓存纪律） ----------------
+
+    def _lock_for(self, group_id: str, self_id: str) -> asyncio.Lock:
+        return self._locks.setdefault((group_id, self_id), asyncio.Lock())
+
+    async def _write_status(
+        self,
+        group_id: str,
+        self_id: str,
+        new_status: str,
+        *,
+        reset: bool = False,
+        expect: str | None = None,
+        platform_id: str = "",
+        group_name: str = "",
+        deadline: Any = _UNSET,
+        status_source: Any = _UNSET,
+        now: int | None = None,
+        **cas_fields: Any,
+    ) -> bool:
+        """唯一写路径：同函数内落库并同步内存缓存。
+
+        reset=True → store.upsert_tos_reset 整行重置（入群/重置场景）；否则 CAS
+        （expect 必填，失败返回 False 不动缓存）。deadline / status_source 用 _UNSET
+        哨兵区分“未传”与“显式传 None”：显式传入者在 CAS 路径并入 cas_fields 一并落库
+        （Store CAS 字段白名单含二者），未传则保持原值不动——否则 WebUI 覆盖 /
+        enforce 转换 / left 自愈写入的 status_source、deadline 会被静默丢弃。
+        """
+        if reset:
+            await self._store.upsert_tos_reset(
+                group_id, self_id, platform_id, group_name, new_status,
+                None if deadline is _UNSET else deadline,
+                status_source="event" if status_source is _UNSET else status_source,
+                now=now,
+            )
+            self._cache[(group_id, self_id)] = _CacheEntry(new_status, None)
+            return True
+        if expect is None:
+            raise ValueError("非 reset 写路径必须提供 expect 前置状态（CAS）")
+        for name, value in (("deadline", deadline), ("status_source", status_source)):
+            if value is not _UNSET:
+                cas_fields[name] = value
+        ok = await self._store.cas_update_tos_status(
+            group_id, self_id, expect, new_status, now=now, **cas_fields
+        )
+        if ok:
+            prev = self._cache.get((group_id, self_id))
+            last_prompt = cas_fields.get(
+                "last_prompt_at", prev.last_prompt_at if prev else None
+            )
+            self._cache[(group_id, self_id)] = _CacheEntry(new_status, last_prompt)
+        return ok
+
+    # ---------------- 平台调用薄壳（全部 try/except，DESIGN §14） ----------------
+
+    async def _send_group(
+        self, platform_id: str, self_id: str, group_id: str, text: str
+    ) -> bool:
+        if not text:
+            return True  # 空模板 = 不发（texts 约定）
+        client = self._client(platform_id)
+        if client is None:
+            logger.warning("平台 %s client 不可用，群 %s 消息未发送", platform_id, group_id)
+            return False
+        try:
+            await client.call_action(
+                "send_group_msg",
+                group_id=int(group_id), message=text, self_id=int(self_id),
+            )
+            return True
+        except Exception:
+            logger.exception("发送群消息失败：group=%s self=%s", group_id, self_id)
+            return False
+
+    async def _leave_group(self, platform_id: str, self_id: str, group_id: str) -> bool:
+        client = self._client(platform_id)
+        if client is None:
+            logger.warning("平台 %s client 不可用，无法退群 %s", platform_id, group_id)
+            return False
+        try:
+            await client.call_action(
+                "set_group_leave", group_id=int(group_id), self_id=int(self_id)
+            )
+            return True
+        except Exception:
+            logger.exception("退群失败：group=%s self=%s", group_id, self_id)
+            return False
+
+    async def _fetch_role(
+        self, platform_id: str, self_id: str, group_id: str, user_id: str
+    ) -> str | None:
+        """查群内角色（no_cache=True）；任何失败返回 None（调用方 fail-closed）。"""
+        client = self._client(platform_id)
+        if client is None:
+            return None
+        try:
+            info = await client.call_action(
+                "get_group_member_info",
+                group_id=int(group_id), user_id=int(user_id),
+                no_cache=True, self_id=int(self_id),
+            )
+        except Exception:
+            logger.exception(
+                "get_group_member_info 失败：group=%s user=%s", group_id, user_id
+            )
+            return None
+        role = info.get("role") if isinstance(info, dict) else None
+        return role if isinstance(role, str) else None
+
+    # ---------------- 渲染与派生 ----------------
+
+    def _render(self, key: str, **params: Any) -> str:
+        return texts.render(self._cfg, key, **params)
+
+    def _deadline_from(self, now: int) -> int | None:
+        hours = self._cfg.tos.timeout_hours
+        return None if hours <= 0 else now + hours * 3600
+
+    def _tos_version(self) -> str:
+        """当前生效条款文本（配置覆盖或内置默认）的哈希，同意时入库审计。"""
+        template = self._cfg.texts.get("tos_prompt").strip() or texts.DEFAULT_TEXTS["tos_prompt"]
+        return hashlib.sha256(template.encode("utf-8")).hexdigest()[:16]
+
+    def _agree_commands(self) -> tuple[str, ...]:
+        return parse_command_aliases(self._cfg.tos.agree_command, "同意条款")
+
+    def _reject_commands(self) -> tuple[str, ...]:
+        return parse_command_aliases(self._cfg.tos.reject_command, "拒绝条款")
+
+    async def _send_prompt(
+        self, platform_id: str, self_id: str, group_id: str, group_name: str
+    ) -> None:
+        prompt = self._render(
+            "tos_prompt",
+            group_name=group_name or group_id,
+            agree_command=self._agree_commands()[0],
+            reject_command=self._reject_commands()[0],
+            timeout_hours=self._cfg.tos.timeout_hours,
+        )
+        await self._send_group(platform_id, self_id, group_id, prompt)
+
+    async def _audit(
+        self,
+        action: str,
+        target: str,
+        detail: dict[str, Any],
+        now: int,
+        *,
+        operator: str = "auto",
+        source: str = "auto",
+    ) -> None:
+        await self._store.add_audit(
+            action, target, json.dumps(detail, ensure_ascii=False),
+            operator, source, now=now,
+        )
+
+    # ---------------- 入群流程（DESIGN §6.2） ----------------
+
+    async def handle_join(
+        self,
+        group_id: str,
+        self_id: str,
+        platform_id: str,
+        group_name: str,
+        inviter_id: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """入群（风控通过后）启动 ToS 流程。
+
+        Plan 4 接入 §9.2 风控后：风控命中即退群，不再调用本函数。
+        豁免捷径（v2 收窄）：仅 Bot 全局管理员邀请 + admin_invite_auto_agree。
+        审批群（approval.manage_group）强制 exempt。
+        tos.enabled=false：仍整行记账 pending（重开时 tick 重算 deadline），但不发群提示。
+        """
+        ts = int(time.time()) if now is None else now
+        gid, sid = str(group_id), str(self_id)
+        name = texts.truncate_untrusted(str(group_name or ""), texts.GROUP_NAME_LIMIT)
+        inviter = str(inviter_id or "")
+        async with self._lock_for(gid, sid):
+            await self._apply_join(gid, sid, platform_id, name, inviter, ts)
+        if self._cfg.notice.on_group_increase:
+            await self._notifier.send_admin(
+                self._render(
+                    "notice_group_increase",
+                    group_name=name or gid, group_id=gid, operator_id=inviter or "未知",
+                ),
+                category="group_increase",
+            )
+
+    async def _apply_join(
+        self, gid: str, sid: str, platform_id: str, name: str, inviter: str, ts: int
+    ) -> None:
+        manage_group = str(self._cfg.approval.manage_group).strip()
+        if manage_group and gid == manage_group:
+            await self._write_status(
+                gid, sid, STATUS_EXEMPT, reset=True, platform_id=platform_id,
+                group_name=name, deadline=None, status_source="event", now=ts,
+            )
+            await self._audit(
+                "tos_exempt", f"group:{gid}",
+                {"self_id": sid, "reason": "manage_group"}, ts,
+            )
+            return
+        if (
+            self._cfg.tos.admin_invite_auto_agree
+            and inviter
+            and inviter in {str(a) for a in self._admins()}
+        ):
+            await self._write_status(
+                gid, sid, STATUS_AGREED, reset=True, platform_id=platform_id,
+                group_name=name, deadline=None, status_source="event", now=ts,
+            )
+            await self._write_status(
+                gid, sid, STATUS_AGREED, expect=STATUS_AGREED,
+                agreed_by=inviter, tos_version=self._tos_version(), now=ts,
+            )
+            await self._audit(
+                "tos_admin_invite_agree", f"group:{gid}",
+                {"self_id": sid, "inviter": inviter}, ts,
+            )
+            return
+        await self._write_status(
+            gid, sid, STATUS_PENDING, reset=True, platform_id=platform_id,
+            group_name=name, deadline=self._deadline_from(ts),
+            status_source="event", now=ts,
+        )
+        await self._audit(
+            "tos_pending", f"group:{gid}", {"self_id": sid, "inviter": inviter}, ts
+        )
+        if self._cfg.tos.enabled:
+            await self._send_prompt(platform_id, sid, gid, name)
