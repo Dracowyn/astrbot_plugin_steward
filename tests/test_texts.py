@@ -16,6 +16,7 @@ from core.texts import (
     NICKNAME_LIMIT,
     render,
     truncate_untrusted,
+    validate_templates,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,3 +112,29 @@ def test_render_unknown_key_raises() -> None:
 def test_render_int_params_coerced_to_str() -> None:
     out = render(StewardConfig({}), "approval_waiting", count=3)
     assert "3" in out
+
+
+def test_validate_templates_ok_for_default_and_legal_overrides() -> None:
+    assert validate_templates(StewardConfig({})) == []  # 无覆盖 → 无告警
+    cfg = StewardConfig({"texts": {"tos_agreed": "感谢 {operator}！"}})
+    assert validate_templates(cfg) == []
+
+
+def test_validate_templates_flags_illegal_placeholder() -> None:
+    cfg = StewardConfig(
+        {
+            "texts": {
+                "tos_agreed": "{operator} 同意（凭据 {flag}）",  # {flag} 非法
+                "approval_waiting": "共 {count} 条",  # 合法
+                "notice_kick": "{no_such} 把我踢了",  # {no_such} 非法
+            }
+        }
+    )
+    assert validate_templates(cfg) == ["notice_kick", "tos_agreed"]  # 按 key 排序
+
+
+def test_validate_templates_reply_allows_documented_placeholders() -> None:
+    ok = StewardConfig({"texts": {"notice_admin_set_reply": "收到，{group_name}！"}})
+    assert validate_templates(ok) == []
+    bad = StewardConfig({"texts": {"notice_admin_unset_reply": "{operator} 撤了我"}})
+    assert validate_templates(bad) == ["notice_admin_unset_reply"]

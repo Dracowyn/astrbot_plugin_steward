@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import unicodedata
 from typing import Any, Protocol
 
@@ -119,3 +120,33 @@ def render(cfg: ConfigLike, key: str, **params: Any) -> str:
         return ""
     values = _SafeFormatDict({k: str(v) for k, v in params.items()})
     return template.format_map(values)
+
+
+_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+
+# *_reply 模板内置默认为空，合法占位符无法从默认模板提取，在此显式补充
+# （与 _conf_schema.json 中对应 description 声明的占位符保持一致）。
+_REPLY_EXTRA_ALLOWED: dict[str, frozenset[str]] = {
+    "notice_admin_set_reply": frozenset({"group_name"}),
+    "notice_admin_unset_reply": frozenset({"group_name"}),
+}
+
+
+def validate_templates(cfg: ConfigLike) -> list[str]:
+    """校验所有非空配置覆盖模板的占位符合法性（DESIGN §13 启动时校验）。
+
+    合法集合 = 对应内置默认模板中正则提取的占位符 ∪ _REPLY_EXTRA_ALLOWED 补充。
+    返回使用了非法占位符的 key 排序列表；纯函数无副作用，
+    由后续计划的 initialize() 调用并对每个 key 记 logger.warning。
+    """
+    invalid: list[str] = []
+    for key in sorted(DEFAULT_TEXTS):
+        override = cfg.texts.get(key)
+        if not override.strip():
+            continue
+        allowed = set(_PLACEHOLDER_RE.findall(DEFAULT_TEXTS[key]))
+        allowed |= _REPLY_EXTRA_ALLOWED.get(key, frozenset())
+        used = set(_PLACEHOLDER_RE.findall(override))
+        if used - allowed:
+            invalid.append(key)
+    return invalid
