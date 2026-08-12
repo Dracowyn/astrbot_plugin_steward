@@ -1,0 +1,307 @@
+"""SQLite 访问层：建表 / 迁移 / CRUD / 清理（DESIGN §5）。
+
+纯 aiosqlite + 标准库实现，不 import astrbot。
+单连接只保证单条 SQL 原子，跨 await 的状态迁移一律走 CAS 方法
+（UPDATE ... WHERE 前置状态 + rowcount 判定，DESIGN §4.3）。
+所有写方法带 now 参数（None 取当前时间），测试传显式时间戳。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+FINAL_REQUEST_STATUSES: tuple[str, ...] = (
+    "approved",
+    "rejected",
+    "blocked",
+    "expired",
+    "failed",
+)
+
+_SCHEMA_V1 = """
+CREATE TABLE meta (              -- 键值杂项：bootstrapped:<self_id>、账号注册表等
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE tos_status (
+  group_id     TEXT NOT NULL,
+  self_id      TEXT NOT NULL,
+  platform_id  TEXT NOT NULL,
+  group_name   TEXT DEFAULT '',
+  status       TEXT NOT NULL,          -- pending / agreed / exempt / left
+  status_source TEXT DEFAULT 'event',  -- bootstrap / enforce / event / webui（供回滚区分）
+  agreed_by    TEXT,                   -- 同意人 QQ；WebUI 操作记 'webui:<用户名>'
+  tos_version  TEXT DEFAULT '',        -- 同意时条款文本哈希（审计用）
+  joined_at    INTEGER,
+  deadline     INTEGER,                -- NULL = 永不超时（timeout_hours<=0 时）
+  last_prompt_at INTEGER,
+  reminded     INTEGER DEFAULT 0,
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (group_id, self_id)
+);
+
+CREATE TABLE requests (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,   -- 审批编号，对用户可见
+  kind       TEXT NOT NULL,            -- friend / group_invite
+  flag       TEXT NOT NULL,            -- OneBot 审批凭据（只在库里，不进任何消息）
+  user_id    TEXT NOT NULL,
+  nickname   TEXT DEFAULT '',          -- 入库前截断（≤200 字符）+ 控制字符过滤
+  group_id   TEXT,
+  group_name TEXT DEFAULT '',          -- 同上截断
+  comment    TEXT DEFAULT '',          -- 同上截断（≤500 字符）
+  status     TEXT NOT NULL,            -- pending / processing / approved / rejected /
+                                       -- blocked / expired / failed
+  decided_by TEXT,                     -- QQ / 'auto' / 'webui:<用户名>' / 'llm'
+  decided_at INTEGER,
+  reason     TEXT DEFAULT '',
+  expires_at INTEGER NOT NULL,         -- created_at + approval.flag_ttl_hours
+  self_id    TEXT NOT NULL,
+  platform_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_requests_status ON requests (status, created_at);
+CREATE INDEX idx_requests_ident  ON requests (kind, user_id, group_id, self_id);
+
+CREATE TABLE blacklist (               -- 全局语义（跨 self_id 生效）
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_type TEXT NOT NULL,           -- user / group
+  target_id   TEXT NOT NULL,
+  reason      TEXT DEFAULT '',
+  operator    TEXT NOT NULL,
+  source      TEXT NOT NULL,           -- manual / kick / abuse / llm / webui / approval
+  created_at  INTEGER NOT NULL,
+  UNIQUE (target_type, target_id)      -- 重复拉黑 = ON CONFLICT DO UPDATE（幂等，刷新原因）
+);
+
+CREATE TABLE group_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id   TEXT NOT NULL,
+  self_id    TEXT NOT NULL,
+  event_type TEXT NOT NULL,            -- admin_set / admin_unset / join / kick_me
+  operator_id TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_group_events ON group_events (group_id, self_id, event_type, created_at);
+
+CREATE TABLE audit_log (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  action     TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  detail     TEXT DEFAULT '',          -- JSON；写入攻击者可控文本前截断
+  operator   TEXT NOT NULL,            -- WebUI username 为空时记 'webui:unknown'
+  source     TEXT NOT NULL,            -- command / llm / webui / auto
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_audit_created ON audit_log (created_at);
+CREATE INDEX idx_audit_action  ON audit_log (action);
+"""
+
+# 迁移框架：_MIGRATIONS[i] 把 user_version=i 升到 i+1。
+# 后续 schema 变更 = 追加一段 SQL 脚本，禁止修改已发布的历史段。
+_MIGRATIONS: tuple[str, ...] = (_SCHEMA_V1,)
+
+
+@dataclass(frozen=True)
+class TosRow:
+    group_id: str
+    self_id: str
+    platform_id: str
+    group_name: str
+    status: str
+    status_source: str
+    agreed_by: str | None
+    tos_version: str
+    joined_at: int | None
+    deadline: int | None
+    last_prompt_at: int | None
+    reminded: int
+    updated_at: int
+
+
+@dataclass(frozen=True)
+class RequestRow:
+    id: int
+    kind: str
+    flag: str
+    user_id: str
+    nickname: str
+    group_id: str | None
+    group_name: str
+    comment: str
+    status: str
+    decided_by: str | None
+    decided_at: int | None
+    reason: str
+    expires_at: int
+    self_id: str
+    platform_id: str
+    created_at: int
+
+
+@dataclass(frozen=True)
+class BlackRow:
+    id: int
+    target_type: str
+    target_id: str
+    reason: str
+    operator: str
+    source: str
+    created_at: int
+
+
+@dataclass(frozen=True)
+class GroupEventRow:
+    id: int
+    group_id: str
+    self_id: str
+    event_type: str
+    operator_id: str
+    created_at: int
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    id: int
+    action: str
+    target: str
+    detail: str
+    operator: str
+    source: str
+    created_at: int
+
+
+def _tos_row(row: aiosqlite.Row) -> TosRow:
+    return TosRow(
+        group_id=row["group_id"],
+        self_id=row["self_id"],
+        platform_id=row["platform_id"],
+        group_name=row["group_name"],
+        status=row["status"],
+        status_source=row["status_source"],
+        agreed_by=row["agreed_by"],
+        tos_version=row["tos_version"],
+        joined_at=row["joined_at"],
+        deadline=row["deadline"],
+        last_prompt_at=row["last_prompt_at"],
+        reminded=row["reminded"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _request_row(row: aiosqlite.Row) -> RequestRow:
+    return RequestRow(
+        id=row["id"],
+        kind=row["kind"],
+        flag=row["flag"],
+        user_id=row["user_id"],
+        nickname=row["nickname"],
+        group_id=row["group_id"],
+        group_name=row["group_name"],
+        comment=row["comment"],
+        status=row["status"],
+        decided_by=row["decided_by"],
+        decided_at=row["decided_at"],
+        reason=row["reason"],
+        expires_at=row["expires_at"],
+        self_id=row["self_id"],
+        platform_id=row["platform_id"],
+        created_at=row["created_at"],
+    )
+
+
+def _black_row(row: aiosqlite.Row) -> BlackRow:
+    return BlackRow(
+        id=row["id"],
+        target_type=row["target_type"],
+        target_id=row["target_id"],
+        reason=row["reason"],
+        operator=row["operator"],
+        source=row["source"],
+        created_at=row["created_at"],
+    )
+
+
+def _group_event_row(row: aiosqlite.Row) -> GroupEventRow:
+    return GroupEventRow(
+        id=row["id"],
+        group_id=row["group_id"],
+        self_id=row["self_id"],
+        event_type=row["event_type"],
+        operator_id=row["operator_id"],
+        created_at=row["created_at"],
+    )
+
+
+def _audit_row(row: aiosqlite.Row) -> AuditRow:
+    return AuditRow(
+        id=row["id"],
+        action=row["action"],
+        target=row["target"],
+        detail=row["detail"],
+        operator=row["operator"],
+        source=row["source"],
+        created_at=row["created_at"],
+    )
+
+
+def _now_or(now: int | None) -> int:
+    return int(time.time()) if now is None else now
+
+
+class Store:
+    """steward.db 的唯一访问入口。"""
+
+    def __init__(self) -> None:
+        self._db: aiosqlite.Connection | None = None
+
+    @property
+    def db(self) -> aiosqlite.Connection:
+        if self._db is None:
+            raise RuntimeError("Store 尚未 open()")
+        return self._db
+
+    async def open(self, db_path: Path) -> None:
+        db = await aiosqlite.connect(db_path)
+        db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA journal_mode=WAL")
+        self._db = db
+        await self._migrate()
+
+    async def close(self) -> None:
+        if self._db is None:
+            return
+        await self._db.close()
+        self._db = None
+
+    async def user_version(self) -> int:
+        cursor = await self.db.execute("PRAGMA user_version")
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    async def _migrate(self) -> None:
+        version = await self.user_version()
+        for target in range(version, len(_MIGRATIONS)):
+            await self.db.executescript(_MIGRATIONS[target])
+            await self.db.execute(f"PRAGMA user_version = {target + 1}")
+            await self.db.commit()
+
+    # ---------------- meta ----------------
+
+    async def get_meta(self, key: str) -> str | None:
+        cursor = await self.db.execute("SELECT value FROM meta WHERE key = ?", (key,))
+        row = await cursor.fetchone()
+        return row["value"] if row else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        await self.db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        await self.db.commit()
