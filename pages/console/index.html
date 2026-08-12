@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QQ 管家</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <h1 class="topbar-title">QQ 管家</h1>
+    <label class="account-select-wrap">
+      账号
+      <select id="account-select" aria-label="选择账号"></select>
+    </label>
+  </header>
+
+  <nav class="tabs" id="tabs" aria-label="管理台分区">
+    <a href="#overview" data-tab="overview" class="tab-link">概览与条款</a>
+    <a href="#roster" data-tab="roster" class="tab-link">群与好友</a>
+    <a href="#requests" data-tab="requests" class="tab-link">待审</a>
+    <a href="#blacklist" data-tab="blacklist" class="tab-link">黑名单</a>
+    <a href="#logs" data-tab="logs" class="tab-link">日志</a>
+  </nav>
+
+  <main id="panels">
+    <section id="panel-overview" class="panel" hidden>
+      <div class="cards" id="overview-cards"></div>
+      <h2>条款状态</h2>
+      <div class="toolbar">
+        <select id="tos-status-filter" aria-label="按状态筛选">
+          <option value="">全部状态</option>
+          <option value="pending">待同意</option>
+          <option value="agreed">已同意</option>
+          <option value="exempt">豁免</option>
+          <option value="left">已退出</option>
+        </select>
+        <button id="tos-refresh" type="button">刷新</button>
+      </div>
+      <table class="data-table" id="tos-table">
+        <thead><tr><th>群号</th><th>群名</th><th>状态</th><th>来源</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="panel-roster" class="panel" hidden>
+      <div class="toolbar">
+        <button id="roster-groups-tab" type="button" class="subtab active">群列表</button>
+        <button id="roster-friends-tab" type="button" class="subtab">好友列表</button>
+        <button id="roster-refresh" type="button">刷新</button>
+        <span id="roster-stale-badge" class="badge" hidden>数据可能不是最新（协议端离线，展示缓存）</span>
+      </div>
+      <table class="data-table" id="roster-table">
+        <thead><tr id="roster-thead-row"></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="panel-requests" class="panel" hidden>
+      <div class="toolbar">
+        <select id="requests-status-filter" aria-label="按状态筛选">
+          <option value="pending">待处理</option>
+          <option value="">全部</option>
+          <option value="approved">已同意</option>
+          <option value="rejected">已拒绝</option>
+          <option value="blocked">已拉黑</option>
+          <option value="expired">已过期</option>
+          <option value="failed">失败</option>
+        </select>
+        <button id="requests-refresh" type="button">刷新</button>
+      </div>
+      <table class="data-table" id="requests-table">
+        <thead><tr><th>编号</th><th>类型</th><th>申请人</th><th>群</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager" id="requests-pager"></div>
+    </section>
+
+    <section id="panel-blacklist" class="panel" hidden>
+      <div class="toolbar">
+        <button id="blacklist-add-btn" type="button">新增拉黑</button>
+        <button id="blacklist-refresh" type="button">刷新</button>
+      </div>
+      <table class="data-table" id="blacklist-table">
+        <thead><tr><th>类型</th><th>目标</th><th>原因</th><th>操作人</th><th>来源</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager" id="blacklist-pager"></div>
+    </section>
+
+    <section id="panel-logs" class="panel" hidden>
+      <div class="toolbar">
+        <input id="logs-action-filter" type="text" placeholder="按 action 筛选" aria-label="按 action 筛选">
+        <select id="logs-source-filter" aria-label="按来源筛选">
+          <option value="">全部来源</option>
+          <option value="command">指令</option>
+          <option value="llm">LLM 工具</option>
+          <option value="webui">WebUI</option>
+          <option value="auto">自动</option>
+        </select>
+        <button id="logs-refresh" type="button">刷新</button>
+      </div>
+      <table class="data-table" id="logs-table">
+        <thead><tr><th>时间</th><th>动作</th><th>目标</th><th>操作人</th><th>来源</th><th>详情</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager" id="logs-pager"></div>
+    </section>
+  </main>
+
+  <div id="confirm-modal" class="modal" hidden>
+    <div class="modal-box">
+      <p id="confirm-modal-text"></p>
+      <div class="modal-actions">
+        <button id="confirm-modal-cancel" type="button" class="btn">取消</button>
+        <button id="confirm-modal-ok" type="button" class="btn btn-danger">确认</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
