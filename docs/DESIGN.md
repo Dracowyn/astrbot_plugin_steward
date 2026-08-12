@@ -547,3 +547,82 @@ README 建议用户在 WebUI 组件页再把工具配置为 admin 双保险。
    黑名单全局生效；审批员配置不分账号（多账号共用，README 声明）。
 9. **实现纪律**：filter 装饰器叠加时 priority 必须写在最内层，否则静默失效
    （initialize 自检，见 §4.1）；群邀请"同意审批"≠"同意条款"，入群后仍走 ToS。
+
+## 17. 自主决策域（autonomy，v3 追加，用户已批准）
+
+Bot 人格在与**普通用户**对话中的有限自卫能力。授权分级（决策记录）：
+
+- **终止对话**（可逆）：自主执行——全局屏蔽当前对话者（所有群+私聊），LLM 分档选时长，
+  到期自愈；
+- **退群**（不可逆）：仅可提交提议进 §7 待审队列，管理员批准后执行。
+
+### 17.1 LLM 工具（普通对话可触发——本域工具**不做** is_admin 校验，这是设计而非遗漏）
+
+| 工具 | 行为 | 目标锁定 |
+|---|---|---|
+| `steward_terminate_conversation(tier, reason)` | 全局屏蔽 | 强制 = `event.get_sender_id()`，**无目标参数** |
+| `steward_propose_leave_group(reason)` | 提交 leave_group 提议 | 强制 = 当前群号，**无目标参数**；私聊调用直接拒绝 |
+
+防注入第一护栏：工具不接受任何目标参数——用户 A 永远无法诱导 Bot 屏蔽用户 B 或退
+别的群，注入的最大伤害是"自伤"（自己被屏蔽）或"提议进队列"（无直接伤害）。平台校验
+（aiocqhttp）保留；`tier` 白名单校验，非法值按最小档处理；总开关/分项开关关闭时函数体
+返回"该功能未启用"（llm_tool 注册是静态的，开关只能靠函数体校验）。
+
+### 17.2 判定：自卫准则注入
+
+`autonomy.guidelines`（可编辑文本；默认：连续辱骂/骚扰/刻意诱导违规，单条消息不足以
+判定）经 `on_llm_request` 钩子附加到系统提示，并附工具使用约束（"仅在明确符合准则时
+调用"）。总开关关闭时不注入。
+
+### 17.3 屏蔽执行：拦在 LLM 层，不碰消息管道
+
+吸取 HIGH-1 教训：**不用**管道拦截器 stop_event（会吞其他插件事件——签到/点歌等不受
+屏蔽影响）。`on_llm_request` 钩子检查 sender 是否处于 active 屏蔽期：命中 → 终止本次
+LLM 请求；首次命中发 `autonomy_mute_inform` 模板（含解除时间）并置 informed 标记，之后
+完全静默。该钩子天然覆盖 `empty_mention_waiting` 绕过路径（§16.3）。与 ToS 兜底共用
+钩子入口，屏蔽检查在 ToS 检查之前。本插件指令均管理员限定且管理员不可被屏蔽，指令面
+无需额外处理。
+
+### 17.4 数据模型
+
+新表 `mutes`：`id, user_id, tier, until_ts, reason(截断), trigger_summary(截断+控制字符
+过滤), status(active/revoked/expired), informed(0/1), created_at, created_by,
+revoked_by, revoked_at`。同一用户已 active 再触发：幂等刷新 `until_ts = max(旧, 新)`，
+不重复通知、不重复计入熔断计数。全局语义跨 self_id（同黑名单 §16.8）。
+
+### 17.5 护栏
+
+- **防自锁**：`is_protected_user`（Bot 管理员/审批员）不可被屏蔽，函数体硬校验；
+- **频率熔断**：窗口计数直接查 mutes 表 `created_at`（不引入新状态）；每小时默认 3、
+  每日默认 10（可配置），超限自动降级为"屏蔽提议"（requests 新 type=`mute_user`，批准
+  后执行屏蔽）并 `escalate_to_admins` 告警；
+- **立即通知**：每次自主屏蔽走 notify 降级链（`autonomy_mute_notice` 模板：用户/理由/
+  档位/触发摘要 wrap_untrusted/撤销指令提示）；
+- **撤销**：指令「屏蔽列表」「解除屏蔽 <QQ>」（管理员）+ WebUI 一键撤销；
+- **到期**：挂 §4.3 调度 tick，active 且 until_ts 过期 → expired（CAS，WHERE status）。
+
+### 17.6 退群提议
+
+requests 新 type=`leave_group`：payload 含群号/self_id/Bot 理由/触发摘要（入库截断，
+出库 wrap_untrusted）。三入口（编号审批指令/管理员 LLM 工具/WebUI 待审页）同源可见
+可批；同意 → `set_group_leave` + tos 状态置 left；拒绝 → 记录，`proposal_cooldown_hours`
+内同群不再重复提议（防骚扰管理员）。防自锁：`manage_group` 不可被提议。
+
+### 17.7 配置（追加 §13 分组）
+
+- `autonomy`：`enabled`(**false**，保守发布)、`terminate_enabled`(true)、
+  `leave_proposal_enabled`(true)、`guidelines`(text，留空用内置默认)、
+  `tiers`("1h,24h,168h")、`hourly_limit`(3)、`daily_limit`(10)、
+  `proposal_cooldown_hours`(24)
+- `texts` 追加：`autonomy_mute_inform`、`autonomy_mute_notice`、
+  `autonomy_leave_proposal_notice`、`autonomy_mute_proposal_notice`
+
+### 17.8 管理面与测试
+
+- WebUI：黑名单标签页内加"自主屏蔽"区块（活跃屏蔽列表 + 一键撤销，API：GET `/mutes`、
+  POST `/mutes/revoke`）；退群/屏蔽提议自然出现在待审标签（type 徽标区分）。
+- 全链路落 audit_log（action=auto_mute/mute_revoke/leave_proposal…）。
+- 单测：档位解析与夹紧、幂等刷新、熔断窗口边界、防自锁、降级提议、到期 CAS、
+  准则注入开关、inform 只发一次、提议冷却。
+- README 追加已知风险：a) 本域两工具必须在 WebUI 组件页保持 member 权限（误配 admin
+  会使自主能力失效）；b) 注入残余风险=自伤或进队列，无指向性伤害（见 §17.1）。
