@@ -146,6 +146,11 @@ class WebApi:
         cache.set(self_id, data)
         return self._ok({"data": data, "stale": False})
 
+    async def get_mutes(self):
+        """GET /mutes：生效中的自主屏蔽（全局语义，不支持 self_id 过滤）。"""
+        rows = await self._s.mutes.list_active()
+        return self._ok({"data": [h.mute_row_to_dict(r) for r in rows], "total": len(rows)})
+
     # ---------------- POST ----------------
 
     async def post_tos_set(self):
@@ -221,3 +226,13 @@ class WebApi:
             "delete_friend", ",".join(user_ids), result.summary_text(), operator, "webui"
         )
         return json_response({"ok": result.ok, "failed": result.failed, "summary": result.summary_text()})
+
+    async def post_mutes_revoke(self):
+        """POST /mutes/revoke：{user_id}——一键撤销（DESIGN §17.5 误判兜底）。"""
+        body = await request.json(default={})
+        parsed = h.parse_mute_revoke_payload(body)
+        if not parsed.ok:
+            return error_response(parsed.error)
+        operator = h.webui_operator(request.username)
+        removed = await self._s.mutes.revoke(parsed.value, operator, "webui")
+        return json_response({"removed": removed})

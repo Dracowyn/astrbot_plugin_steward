@@ -198,7 +198,40 @@ def request_row_to_dict(row: Any) -> dict[str, Any]:
         "self_id": row.self_id,
         "platform_id": row.platform_id,
         "created_at": row.created_at,
+        "payload": getattr(row, "payload", ""),
     }
+
+
+def mute_row_to_dict(row: Any) -> dict[str, Any]:
+    """MuteRow -> JSON 安全 dict（DESIGN §17.4）。
+
+    reason / trigger_summary 为 LLM 生成的用户可控文本，前端必须用 textContent
+    渲染（DESIGN §12.1 XSS 硬性规范）。
+    """
+    return {
+        "id": row.id,
+        "user_id": row.user_id,
+        "tier": row.tier,
+        "until_ts": row.until_ts,
+        "reason": row.reason,
+        "trigger_summary": row.trigger_summary,
+        "status": row.status,
+        "informed": row.informed,
+        "created_at": row.created_at,
+        "created_by": row.created_by,
+        "revoked_by": row.revoked_by,
+        "revoked_at": row.revoked_at,
+    }
+
+
+def parse_mute_revoke_payload(body: Any) -> ParsedPayload:
+    """校验 POST /mutes/revoke 请求体：{user_id}。"""
+    if (guard := _require_dict(body)) is not None:
+        return guard
+    user_id = str(body.get("user_id") or "").strip()
+    if not user_id.isdigit():
+        return ParsedPayload(None, "user_id 必填且必须为数字。")
+    return ParsedPayload(user_id, None)
 
 
 def black_row_to_dict(row: Any) -> dict[str, Any]:

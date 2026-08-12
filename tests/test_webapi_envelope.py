@@ -51,9 +51,10 @@ class _Request:
     def __init__(self) -> None:
         self.query = _Query()
         self.username = "admin"
+        self._body = None
 
     async def json(self, default=None):
-        return default
+        return self._body if self._body is not None else default
 
 
 _web = types.ModuleType("astrbot.api.web")
@@ -109,6 +110,25 @@ class _FakeAccounts:
         return [("111", "aiocqhttp")]
 
 
+class _FakeMutes:
+    def __init__(self, revoke_result: bool = True) -> None:
+        self.revoke_calls: list[tuple[str, str, str]] = []
+        self._revoke_result = revoke_result
+
+    async def list_active(self):
+        return [
+            types.SimpleNamespace(
+                id=1, user_id="10001", tier="1h", until_ts=999, reason="连续辱骂",
+                trigger_summary="辱骂内容摘要", status="active", informed=1,
+                created_at=100, created_by="auto", revoked_by=None, revoked_at=None,
+            )
+        ]
+
+    async def revoke(self, user_id, operator, source):
+        self.revoke_calls.append((user_id, operator, source))
+        return self._revoke_result
+
+
 class _FakeSteward:
     def __init__(self) -> None:
         self.tos = _FakeTos()
@@ -116,10 +136,12 @@ class _FakeSteward:
         self.roster = _FakeRoster()
         self.accounts = _FakeAccounts()
         self.cfg = _FakeCfg()
+        self.mutes = _FakeMutes()
 
 
-def _api_with(query: dict | None = None) -> WebApi:
+def _api_with(query: dict | None = None, body: dict | list | None = None) -> WebApi:
     _web.request.query = _Query(query or {})
+    _web.request._body = body
     return WebApi(_FakeSteward())
 
 
@@ -160,6 +182,28 @@ async def test_get_friends_envelope_exposes_stale_and_data() -> None:
     unwrapped = _unwrap(await _api_with({"self_id": "111"}).get_friends())
     assert unwrapped["stale"] is False
     assert unwrapped["data"][0]["user_id"] == "2"
+
+
+async def test_get_mutes_envelope_exposes_data_and_total() -> None:
+    unwrapped = _unwrap(await _api_with().get_mutes())
+    assert isinstance(unwrapped["data"], list)
+    assert unwrapped["data"][0]["user_id"] == "10001"  # resp.data
+    assert isinstance(unwrapped["total"], int)  # resp.total
+
+
+# ---------------- POST /mutes/revoke：body 不含 data 键，走 Bridge `?? body` 兜底 ----------------
+
+
+async def test_post_mutes_revoke_valid_returns_removed_true() -> None:
+    api = _api_with(body={"user_id": "10001"})
+    unwrapped = _unwrap(await api.post_mutes_revoke())
+    assert unwrapped["removed"] is True
+
+
+async def test_post_mutes_revoke_malformed_body_returns_400() -> None:
+    api = _api_with(body=["not", "a", "dict"])
+    resp = await api.post_mutes_revoke()
+    assert resp.status_code == 400
 
 
 # ---------------- /summary 不被双重包裹（走 Bridge 的 ?? 兜底，保持原样） ----------------

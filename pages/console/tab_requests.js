@@ -1,7 +1,12 @@
 // pages/console/tab_requests.js
 import { apiGet, apiPost, clear, confirmDialog, el, showError } from "./util.js";
 
-const KIND_LABELS = { friend: "好友申请", group_invite: "群邀请" };
+const KIND_LABELS = {
+  friend: "好友申请",
+  group_invite: "群邀请",
+  leave_group: "退群提议",
+  mute_user: "屏蔽提议",
+};
 
 let page = 1;
 let wired = false;
@@ -19,8 +24,18 @@ async function handleDecide(state, row, action) {
   }
 }
 
+function targetFor(row) {
+  if (row.kind === "group_invite" || row.kind === "leave_group") {
+    return row.group_name || row.group_id || "-";
+  }
+  if (row.kind === "mute_user") {
+    return row.user_id || "-";
+  }
+  return "-";
+}
+
 function renderRow(state, row) {
-  const target = row.kind === "group_invite" ? row.group_name || row.group_id || "-" : "-";
+  const target = targetFor(row);
   const actionsCell =
     row.status === "pending"
       ? el("td", {}, [

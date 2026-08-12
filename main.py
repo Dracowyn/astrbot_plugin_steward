@@ -1027,6 +1027,8 @@ class Steward(Star):
             ("/blacklist/remove", api.post_blacklist_remove, ["POST"], "解除拉黑"),
             ("/groups/leave", api.post_groups_leave, ["POST"], "批量退群"),
             ("/friends/delete", api.post_friends_delete, ["POST"], "批量删好友"),
+            ("/mutes", api.get_mutes, ["GET"], "自主屏蔽列表"),
+            ("/mutes/revoke", api.post_mutes_revoke, ["POST"], "撤销自主屏蔽"),
         ]
         for suffix, handler, methods, desc in routes:
             self.context.register_web_api(f"{ROUTE_PREFIX}{suffix}", handler, methods, desc)

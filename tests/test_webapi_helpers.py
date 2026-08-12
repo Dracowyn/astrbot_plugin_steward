@@ -11,11 +11,13 @@ from core.webapi_helpers import (
     build_summary,
     clamp_page,
     clamp_page_size,
+    mute_row_to_dict,
     paginate,
     parse_batch_payload,
     parse_blacklist_add_payload,
     parse_blacklist_remove_payload,
     parse_decide_payload,
+    parse_mute_revoke_payload,
     parse_tos_set_payload,
     request_row_to_dict,
     tos_row_to_dict,
@@ -171,6 +173,33 @@ def test_parse_blacklist_remove_payload_invalid() -> None:
     assert not result.ok
 
 
+# ---------------- parse_mute_revoke_payload ----------------
+
+
+def test_parse_mute_revoke_payload_valid_strips_whitespace() -> None:
+    result = parse_mute_revoke_payload({"user_id": " 10001 "})
+    assert result.ok
+    assert result.value == "10001"
+
+
+def test_parse_mute_revoke_payload_missing_user_id() -> None:
+    result = parse_mute_revoke_payload({})
+    assert not result.ok
+    assert "user_id" in result.error
+
+
+def test_parse_mute_revoke_payload_non_digit_user_id() -> None:
+    result = parse_mute_revoke_payload({"user_id": "abc"})
+    assert not result.ok
+    assert "user_id" in result.error
+
+
+def test_parse_mute_revoke_payload_rejects_non_dict_body() -> None:
+    result = parse_mute_revoke_payload(["not", "a", "dict"])
+    assert not result.ok
+    assert "JSON 对象" in result.error
+
+
 # ---------------- 畸形请求体（非 dict）守卫：request.json(default={}) 对数组/字符串/None 不报错 ----------------
 
 
@@ -222,12 +251,24 @@ def test_request_row_to_dict_excludes_flag() -> None:
         id=1, kind="friend", flag="secret-flag-value", user_id="10001", nickname="老王",
         group_id=None, group_name="", comment="你好", status="pending", decided_by=None,
         decided_at=None, reason="", expires_at=999, self_id="10000", platform_id="aiocqhttp",
-        created_at=100,
+        created_at=100, payload="",
     )
     d = request_row_to_dict(row)
     assert "flag" not in d
     assert "secret-flag-value" not in str(d)
     assert d["id"] == 1 and d["nickname"] == "老王"
+
+
+def test_request_row_to_dict_includes_payload_excludes_flag() -> None:
+    row = SimpleNamespace(
+        id=2, kind="mute_user", flag="secret-flag-value", user_id="10001", nickname="老王",
+        group_id=None, group_name="", comment="", status="pending", decided_by=None,
+        decided_at=None, reason="", expires_at=999, self_id="10000", platform_id="aiocqhttp",
+        created_at=100, payload='{"tier": "1h"}',
+    )
+    d = request_row_to_dict(row)
+    assert "flag" not in d
+    assert d["payload"] == '{"tier": "1h"}'
 
 
 def test_black_row_to_dict() -> None:
@@ -239,6 +280,21 @@ def test_black_row_to_dict() -> None:
     assert d == {
         "id": 1, "target_type": "group", "target_id": "1001", "reason": "spam",
         "operator": "10000", "source": "manual", "created_at": 100,
+    }
+
+
+def test_mute_row_to_dict_has_expected_fields_only() -> None:
+    row = SimpleNamespace(
+        id=1, user_id="10001", tier="1h", until_ts=999, reason="连续辱骂",
+        trigger_summary="辱骂内容摘要", status="active", informed=1,
+        created_at=100, created_by="auto", revoked_by=None, revoked_at=None,
+    )
+    d = mute_row_to_dict(row)
+    assert d == {
+        "id": 1, "user_id": "10001", "tier": "1h", "until_ts": 999,
+        "reason": "连续辱骂", "trigger_summary": "辱骂内容摘要", "status": "active",
+        "informed": 1, "created_at": 100, "created_by": "auto",
+        "revoked_by": None, "revoked_at": None,
     }
 
 
