@@ -1,0 +1,236 @@
+"""core/risk.py RiskService 单元测试：滥用处置幂等 / 事件分支 / 风暴熔断（DESIGN §9/§15）。
+
+真实 Store（临时库）+ 假 notifier/client/blacklist/tos；NoticeEvent 用 SimpleNamespace
+构造同形对象（鸭子类型，不依赖 Plan 2 模块，保持测试独立）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from core.config import StewardConfig
+from core.risk import RISK_LEAVE_EVENT, RiskService
+from core.store import Store
+
+
+class FakeNotifier:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []  # (category, text)
+        self.storm_modes: list[bool] = []
+
+    async def send_admin(
+        self, text: str, category: str = "general", *, escalate_to_admins: bool = True
+    ) -> None:
+        self.sent.append((category, text))
+
+    def set_storm_mode(self, enabled: bool) -> None:
+        self.storm_modes.append(enabled)
+
+
+class FakeClient:
+    """可编程 call_action 假 client：按 action 名配置返回值或抛错。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.responses: dict[str, object] = {}
+        self.errors: set[str] = set()
+
+    async def call_action(self, action: str, **params: object):
+        self.calls.append((action, params))
+        if action in self.errors:
+            raise RuntimeError(f"{action} failed")
+        return self.responses.get(action)
+
+    def actions(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+
+class FakeBlacklist:
+    """契约同 Plan 2 BlacklistService：幂等 upsert（写穿真实 store 便于断言）。"""
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+        self.group_calls: list[tuple[str, str, str, str]] = []
+        self.user_calls: list[tuple[str, str, str, str]] = []
+
+    async def block_group(self, gid: str, reason: str, operator: str, source: str) -> str:
+        self.group_calls.append((gid, reason, operator, source))
+        await self._store.upsert_black("group", gid, reason, operator, source)
+        return f"已拉黑群 {gid}"
+
+    async def block_user(self, uid: str, reason: str, operator: str, source: str) -> str:
+        self.user_calls.append((uid, reason, operator, source))
+        await self._store.upsert_black("user", uid, reason, operator, source)
+        return f"已拉黑用户 {uid}"
+
+
+class FakeTos:
+    def __init__(self) -> None:
+        self.joins: list[tuple[str, str, str, str, str]] = []
+        self.cached: dict[tuple[str, str], str] = {}
+
+    async def handle_join(
+        self, group_id: str, self_id: str, platform_id: str, group_name: str, inviter_id: str
+    ) -> None:
+        self.joins.append((group_id, self_id, platform_id, group_name, inviter_id))
+
+    def get_cached(self, group_id: str, self_id: str) -> str | None:
+        return self.cached.get((group_id, self_id))
+
+
+class FakeEvent:
+    def __init__(self, self_id: str = "20000", platform_id: str = "qq_main") -> None:
+        self._self_id = self_id
+        self._platform_id = platform_id
+
+    def get_self_id(self) -> str:
+        return self._self_id
+
+    def get_platform_id(self) -> str:
+        return self._platform_id
+
+
+def notice(
+    notice_type: str,
+    *,
+    sub_type: str = "",
+    group_id: str = "777",
+    user_id: str = "20000",
+    operator_id: str = "999",
+    duration: int = 0,
+):
+    return SimpleNamespace(
+        notice_type=notice_type, sub_type=sub_type, group_id=group_id,
+        user_id=user_id, operator_id=operator_id, duration=duration,
+    )
+
+
+@pytest.fixture
+async def env_factory(tmp_path: Path):
+    created: list[SimpleNamespace] = []
+
+    async def make(
+        cfg_overrides: dict | None = None, admins: tuple[str, ...] = ("10001",)
+    ) -> SimpleNamespace:
+        store = Store()
+        await store.open(tmp_path / f"steward_{len(created)}.db")
+        cfg = StewardConfig(cfg_overrides or {})
+        notifier = FakeNotifier()
+        client = FakeClient()
+        blacklist = FakeBlacklist(store)
+        tos = FakeTos()
+        svc = RiskService(
+            store, cfg, notifier, lambda _sid: client, blacklist, tos, lambda: list(admins)
+        )
+        e = SimpleNamespace(
+            store=store, cfg=cfg, notifier=notifier, client=client,
+            blacklist=blacklist, tos=tos, svc=svc, event=FakeEvent(),
+        )
+        created.append(e)
+        return e
+
+    yield make
+    for e in created:
+        await e.svc.close()
+        await e.store.close()
+
+
+# ---------------- group_admin：设/撤管理员（§9.3 行 1 + §9.1 规则 1） ----------------
+
+
+async def test_admin_toggle_records_event_and_notifies(env_factory) -> None:
+    e = await env_factory()
+    await e.svc.handle_notice(notice("group_admin", sub_type="set"), e.event)
+    assert await e.store.count_group_events("777", "20000", ["admin_set"], 0) == 1
+    assert len(e.notifier.sent) == 1
+    category, text = e.notifier.sent[0]
+    assert category == "admin_toggle"
+    assert "777" in text
+    assert e.blacklist.group_calls == []  # 未达阈值不拉黑
+
+
+async def test_admin_toggle_notice_gate_off_still_records(env_factory) -> None:
+    e = await env_factory({"notice": {"on_admin_set": False}})
+    await e.svc.handle_notice(notice("group_admin", sub_type="set"), e.event)
+    # 采集恒执行（§9），通知被开关关闭
+    assert await e.store.count_group_events("777", "20000", ["admin_set"], 0) == 1
+    assert e.notifier.sent == []
+
+
+async def test_admin_toggle_abuse_hit_blocks_and_leaves(env_factory) -> None:
+    e = await env_factory()
+    now = int(time.time())
+    # 预置窗口内 3 条设/撤事件，第 4 条经 handle_notice 触发（默认阈值 4）
+    for i, kind in enumerate(("admin_set", "admin_unset", "admin_set")):
+        await e.store.add_group_event("777", "20000", kind, "999", now=now - 10 * (i + 1))
+    await e.svc.handle_notice(notice("group_admin", sub_type="unset"), e.event)
+    assert [c[3] for c in e.blacklist.group_calls] == ["abuse"]
+    assert await e.store.is_blacklisted("group", "777") is True
+    # 群内告别文案（abuse_leave 默认非空）+ 退群兜底
+    assert "send_group_msg" in e.client.actions()
+    assert "set_group_leave" in e.client.actions()
+    # 只发 abuse 通知，不再发常规 admin_toggle 通知（只通知一次）
+    assert [c for c, _ in e.notifier.sent] == ["abuse"]
+    assert len(await e.store.list_audit(action="abuse_block")) == 1
+
+
+async def test_admin_toggle_window_expiry_no_abuse(env_factory) -> None:
+    e = await env_factory()
+    now = int(time.time())
+    window = e.cfg.abuse.admin_toggle_window_minutes * 60
+    for i in range(3):  # 3 条全部落在窗口外
+        await e.store.add_group_event("777", "20000", "admin_set", "999", now=now - window - 100 - i)
+    await e.svc.handle_notice(notice("group_admin", sub_type="set"), e.event)
+    assert e.blacklist.group_calls == []  # 窗口过期不计入（§9.1）
+    assert await e.store.is_blacklisted("group", "777") is False
+
+
+async def test_abuse_idempotent_when_already_blacklisted(env_factory) -> None:
+    e = await env_factory()
+    await e.store.upsert_black("group", "777", "旧原因", "10001", "manual")
+    now = int(time.time())
+    for i in range(4):
+        await e.store.add_group_event("777", "20000", "admin_set", "999", now=now - i - 1)
+    await e.svc.handle_notice(notice("group_admin", sub_type="unset"), e.event)
+    # 已在黑名单：只记日志，不重复拉黑/退群/通知（§9.1 幂等）
+    assert e.blacklist.group_calls == []
+    assert "set_group_leave" not in e.client.actions()
+    assert e.notifier.sent == []
+
+
+# ---------------- 风暴熔断（§9.1）与 tick ----------------
+
+
+async def test_storm_activates_after_threshold_abuse_blocks(env_factory) -> None:
+    e = await env_factory({"abuse": {"admin_toggle_threshold": 1}})
+    for gid in ("g1", "g2", "g3", "g4", "g5"):  # 默认 storm_threshold=5
+        await e.svc.handle_notice(notice("group_admin", sub_type="set", group_id=gid), e.event)
+    assert e.notifier.storm_modes == [True]
+    storm_alerts = [t for c, t in e.notifier.sent if c == "storm"]
+    assert len(storm_alerts) == 1
+    assert "疑似批量恶意拉群" in storm_alerts[0]
+
+
+async def test_storm_not_triggered_below_threshold(env_factory) -> None:
+    e = await env_factory({"abuse": {"admin_toggle_threshold": 1}})
+    for gid in ("g1", "g2", "g3", "g4"):
+        await e.svc.handle_notice(notice("group_admin", sub_type="set", group_id=gid), e.event)
+    assert e.notifier.storm_modes == []
+
+
+async def test_tick_deactivates_storm_after_window(env_factory) -> None:
+    e = await env_factory({"abuse": {"admin_toggle_threshold": 1}})
+    now = int(time.time())
+    for gid in ("g1", "g2", "g3", "g4", "g5"):
+        await e.svc.handle_notice(notice("group_admin", sub_type="set", group_id=gid), e.event)
+    assert e.notifier.storm_modes == [True]
+    window = e.cfg.abuse.storm_window_minutes * 60
+    await e.svc.tick(now + window + 60)   # 窗口内已无命中 -> 解除
+    assert e.notifier.storm_modes == [True, False]
+    await e.svc.tick(now + window + 120)  # 再次 tick：不重复解除
+    assert e.notifier.storm_modes == [True, False]

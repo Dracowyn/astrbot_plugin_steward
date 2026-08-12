@@ -12,9 +12,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from core import texts
+from core.store import Store
+
+logger = logging.getLogger(__name__)
 
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_DAY = 86400
@@ -24,6 +32,10 @@ MUTUAL_CHECK_MAX_MEMBERS = 2000              # §9.2：群人数超过则跳过�
 CONSUMED_NOTICE_TYPES = frozenset(
     {"group_admin", "group_ban", "group_decrease", "group_increase"}
 )
+
+ClientGetter = Callable[[str], Any]                       # self_id -> aiocqhttp client（不可用返回 None）
+AdminsGetter = Callable[[], Sequence[str]]                # -> Bot 全局管理员 QQ 列表
+InspectFunc = Callable[[str, str, int], Awaitable[None]]  # (self_id, group_id, count)
 
 
 @dataclass(frozen=True)
@@ -105,3 +117,205 @@ def should_consume(ev: Any, self_id: str) -> bool:
     if ev.notice_type == "group_decrease":
         return ev.sub_type == "kick_me"
     return str(ev.user_id) == str(self_id)
+
+
+class RiskService:
+    """风控域执行层（DESIGN §9）：采集落库、幂等滥用处置、事件通知、风暴熔断。
+
+    依赖全部注入；平台调用统一经 _call（fail-open）。
+    notifier / blacklist / tos 为鸭子类型（契约见计划头部"消费的既有契约"）。
+    """
+
+    def __init__(
+        self,
+        store: Store,
+        cfg: Any,
+        notifier: Any,
+        client_getter: ClientGetter,
+        blacklist: Any,
+        tos: Any,
+        admins_getter: AdminsGetter,
+    ) -> None:
+        self._store = store
+        self._cfg = cfg
+        self._notifier = notifier
+        self._client_getter = client_getter
+        self._blacklist = blacklist
+        self._tos = tos
+        self._admins_getter = admins_getter
+        self.inspect_func: InspectFunc | None = None  # main 装配 inspector.inspect_to_admin
+        self._abuse_hits: list[int] = []  # 滥用拉黑时间戳（风暴熔断数据源，进程内即可）
+        self._storm_active = False
+        self._tasks: set[asyncio.Task] = set()
+        self._closed = False
+
+    # ---------------- 入口与生命周期 ----------------
+
+    async def handle_notice(self, ev: Any, event: Any) -> None:
+        """§9.3 事件表分发。采集与判定恒执行；通知受 notice.* 开关。
+
+        整体兜底 try/except：notice 处理是高频必经点，异常不得外抛（DESIGN §14）。
+        """
+        self_id = str(event.get_self_id())
+        now = int(time.time())
+        try:
+            if ev.notice_type == "group_admin" and str(ev.user_id) == self_id:
+                await self._on_admin_toggle(ev, self_id, now)
+        except Exception:
+            logger.exception("notice 处理失败: type=%s group=%s", ev.notice_type, ev.group_id)
+
+    async def tick(self, now: int) -> None:
+        """统一调度循环钩子：风暴窗口维护——窗口内已无滥用命中则解除摘要模式（§9.1）。"""
+        self._prune_hits(now)
+        if self._storm_active and not self._abuse_hits:
+            self._storm_active = False
+            self._notifier.set_storm_mode(False)
+
+    async def close(self) -> None:
+        """terminate 时调用：取消并回收全部受管理任务（DESIGN §4.3）。"""
+        self._closed = True
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        """受管理后台任务：强引用集合 + done 回调移除（DESIGN §4.3）。"""
+        if self._closed:
+            coro.close()
+            return
+        task = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ---------------- 平台调用（fail-open） ----------------
+
+    async def _call(self, self_id: str, action: str, **params: Any) -> Any:
+        """统一平台调用容错：client 不可用、参数非法或调用失败均返回 None（风控 fail-open，§9.2/§14）。
+
+        group_id 的 int 转换放在 try 内（而非调用点）：Task 2 集成偏差修正——测试用非数字
+        群号（"g1" 等）驱动风暴多群场景，若转换发生在调用点会抛 ValueError 逃出 fail-open。
+        """
+        client = self._client_getter(self_id)
+        if client is None:
+            logger.warning("账号 %s 的 client 不可用，跳过 %s", self_id, action)
+            return None
+        try:
+            call_params = {
+                key: (int(value) if key == "group_id" and isinstance(value, str) else value)
+                for key, value in params.items()
+            }
+            return await client.call_action(action, self_id=int(self_id), **call_params)
+        except Exception as exc:
+            logger.warning("call_action %s 失败（fail-open）：%s", action, exc)
+            return None
+
+    async def _send_group(self, self_id: str, group_id: str, text: str) -> None:
+        """群内发言；文案为空不发（texts 空模板语义）。"""
+        if not text:
+            return
+        await self._call(self_id, "send_group_msg", group_id=group_id, message=text)
+
+    async def _display_group_name(
+        self, self_id: str, group_id: str, *, in_group: bool = True
+    ) -> str:
+        """通知用群名：在群则实时查询，否则回退 tos_status 快照，最后回退群号。"""
+        if in_group:
+            info = await self._call(self_id, "get_group_info", group_id=group_id)
+            if isinstance(info, dict) and info.get("group_name"):
+                return texts.truncate_untrusted(str(info["group_name"]), texts.GROUP_NAME_LIMIT)
+        row = await self._store.get_tos(group_id, self_id)
+        if row and row.group_name:
+            return row.group_name
+        return group_id
+
+    # ---------------- 滥用统一处置（§9.1，幂等唯一入口） ----------------
+
+    async def _handle_abuse(
+        self, group_id: str, self_id: str, rule: str, detail: str, *, in_group: bool, now: int
+    ) -> None:
+        """滥用命中统一处置：拉黑(source=abuse) -> 在群则发告别文案并退群 -> 通知。
+
+        幂等：目标已在黑名单 -> 只记日志，不重复动作/通知。admin_toggle / quick_kick /
+        leave_loop / kick_block 多规则同时命中时由此保证只处置一次（§9.1）。
+        告别文案先于拉黑发送：BlacklistService.block_group 的连带动作会立刻退群，
+        先发后拉黑才能保证群内告别可达（净效果与 §9.1 顺序等价）；set_group_leave
+        为连带退群被关闭（on_block_group_leave=false）时的兜底，重复调用由 _call 吞掉。
+        """
+        if await self._store.is_blacklisted("group", group_id):
+            logger.info("群 %s 已在黑名单，滥用规则 %s 幂等跳过", group_id, rule)
+            return
+        group_name = await self._display_group_name(self_id, group_id, in_group=in_group)
+        if in_group:
+            await self._send_group(
+                self_id, group_id, texts.render(self._cfg, "abuse_leave", rule=rule)
+            )
+        await self._blacklist.block_group(
+            group_id, f"滥用风控自动拉黑（规则={rule}；{detail}）", "system", "abuse"
+        )
+        if in_group:
+            await self._call(self_id, "set_group_leave", group_id=group_id)
+        await self._store.add_audit(
+            "abuse_block", f"group:{group_id}", f"规则={rule}；{detail}", "system", "auto", now=now
+        )
+        await self._record_abuse_hit(now)
+        await self._notifier.send_admin(
+            texts.render(
+                self._cfg, "notice_abuse",
+                group_name=group_name, group_id=group_id, rule=rule, detail=detail,
+            ),
+            category="abuse",
+        )
+
+    async def _record_abuse_hit(self, now: int) -> None:
+        """记一次滥用拉黑并评估风暴熔断（§9.1 跨群协同攻击）。"""
+        self._abuse_hits.append(now)
+        self._prune_hits(now)
+        if self._storm_active or not check_storm(self._abuse_hits, now, self._cfg.abuse):
+            return
+        self._storm_active = True
+        self._notifier.set_storm_mode(True)
+        await self._notifier.send_admin(
+            f"疑似批量恶意拉群：{self._cfg.abuse.storm_window_minutes} 分钟内滥用拉黑已达 "
+            f"{len(self._abuse_hits)} 次，管理员通知已切换为摘要模式。",
+            category="storm",
+        )
+
+    def _prune_hits(self, now: int) -> None:
+        since = now - self._cfg.abuse.storm_window_minutes * SECONDS_PER_MINUTE
+        self._abuse_hits = [t for t in self._abuse_hits if t >= since]
+
+    # ---------------- group_admin：被设/撤管理员（§9.3 行 1） ----------------
+
+    async def _on_admin_toggle(self, ev: Any, self_id: str, now: int) -> None:
+        """记事件 + 滑动窗口滥用检测（命中走统一处置并不再发常规通知）+ 通知/群内回应。"""
+        event_type = "admin_set" if ev.sub_type == "set" else "admin_unset"
+        operator = str(ev.operator_id or "")
+        await self._store.add_group_event(ev.group_id, self_id, event_type, operator, now=now)
+        window_start = now - self._cfg.abuse.admin_toggle_window_minutes * SECONDS_PER_MINUTE
+        count = await self._store.count_group_events(
+            ev.group_id, self_id, ["admin_set", "admin_unset"], window_start
+        )
+        if check_admin_toggle(count, self._cfg.abuse):
+            detail = f"{self._cfg.abuse.admin_toggle_window_minutes} 分钟内设/撤管理员 {count} 次"
+            await self._handle_abuse(
+                ev.group_id, self_id, "admin_toggle", detail, in_group=True, now=now
+            )
+            return
+        gate = (
+            self._cfg.notice.on_admin_set
+            if event_type == "admin_set"
+            else self._cfg.notice.on_admin_unset
+        )
+        if not gate:
+            return
+        group_name = await self._display_group_name(self_id, ev.group_id)
+        key = "notice_admin_set" if event_type == "admin_set" else "notice_admin_unset"
+        await self._notifier.send_admin(
+            texts.render(self._cfg, key, group_name=group_name, group_id=ev.group_id),
+            category="admin_toggle",
+        )
+        await self._send_group(
+            self_id, ev.group_id, texts.render(self._cfg, f"{key}_reply", group_name=group_name)
+        )
