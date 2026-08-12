@@ -161,6 +161,8 @@ class RiskService:
         try:
             if ev.notice_type == "group_admin" and str(ev.user_id) == self_id:
                 await self._on_admin_toggle(ev, self_id, now)
+            elif ev.notice_type == "group_decrease" and ev.sub_type == "kick_me":
+                await self._on_kick_me(ev, self_id, now)
         except Exception:
             logger.exception("notice 处理失败: type=%s group=%s", ev.notice_type, ev.group_id)
 
@@ -319,3 +321,56 @@ class RiskService:
         await self._send_group(
             self_id, ev.group_id, texts.render(self._cfg, f"{key}_reply", group_name=group_name)
         )
+
+    # ---------------- group_decrease/kick_me：被踢（§9.3 行 3） ----------------
+
+    async def _on_kick_me(self, ev: Any, self_id: str, now: int) -> None:
+        """记事件 + 秒踢检测 + kick_block 拉黑 + 通知。
+
+        秒踢（abuse）优先评估；kick_block_group 仅在群尚未被拉黑时执行——
+        双命中场景由黑名单前置检查保证只拉黑/通知一次（§9.1）。
+        kick_block_user 直接走 BlacklistService（其内部已实现管理员/审批员防自锁，§8.2）。
+        """
+        operator = str(ev.operator_id or "")
+        await self._store.add_group_event(ev.group_id, self_id, "kick_me", operator, now=now)
+        joined_at = await self._resolve_joined_at(ev.group_id, self_id)
+        if check_quick_kick(joined_at, now, self._cfg.abuse):
+            minutes = 0 if joined_at is None else max(0, (now - joined_at) // SECONDS_PER_MINUTE)
+            await self._handle_abuse(
+                ev.group_id, self_id, "quick_kick", f"入群后 {minutes} 分钟内被踢",
+                in_group=False, now=now,
+            )
+        if self._cfg.risk.kick_block_group and not await self._store.is_blacklisted(
+            "group", ev.group_id
+        ):
+            await self._blacklist.block_group(
+                ev.group_id, "机器人被移出群，自动拉黑", "system", "kick"
+            )
+            await self._store.add_audit(
+                "kick_block", f"group:{ev.group_id}", "被踢自动拉黑群", "system", "auto", now=now
+            )
+        if self._cfg.risk.kick_block_user and operator:
+            await self._blacklist.block_user(
+                operator, f"将机器人移出群 {ev.group_id}", "system", "kick"
+            )
+            await self._store.add_audit(
+                "kick_block", f"user:{operator}", "被踢自动拉黑操作者", "system", "auto", now=now
+            )
+        if not self._cfg.notice.on_kick:
+            return
+        group_name = await self._display_group_name(self_id, ev.group_id, in_group=False)
+        await self._notifier.send_admin(
+            texts.render(
+                self._cfg, "notice_kick",
+                group_name=group_name, group_id=ev.group_id, operator_id=operator,
+            ),
+            category="kick",
+        )
+
+    async def _resolve_joined_at(self, group_id: str, self_id: str) -> int | None:
+        """入群时间：tos_status.joined_at -> group_events 最近 join -> None（§9.1 规则 2）。"""
+        row = await self._store.get_tos(group_id, self_id)
+        if row and row.joined_at:
+            return row.joined_at
+        last_join = await self._store.last_group_event(group_id, self_id, "join")
+        return last_join.created_at if last_join else None

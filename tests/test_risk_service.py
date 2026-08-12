@@ -234,3 +234,58 @@ async def test_tick_deactivates_storm_after_window(env_factory) -> None:
     assert e.notifier.storm_modes == [True, False]
     await e.svc.tick(now + window + 120)  # 再次 tick：不重复解除
     assert e.notifier.storm_modes == [True, False]
+
+
+# ---------------- group_decrease/kick_me：被踢（§9.3 行 3） ----------------
+
+
+async def test_quick_kick_double_hit_idempotent(env_factory) -> None:
+    e = await env_factory()
+    now = int(time.time())
+    await e.store.add_group_event("777", "20000", "join", "999", now=now - 60)  # 1 分钟前入群
+    await e.svc.handle_notice(notice("group_decrease", sub_type="kick_me"), e.event)
+    # 秒踢（abuse）与 kick_block_group（默认开）同时命中：只拉黑一次、只发一次 abuse 通知（§9.1）
+    assert [c[3] for c in e.blacklist.group_calls] == ["abuse"]
+    assert len([t for c, t in e.notifier.sent if c == "abuse"]) == 1
+    # 被踢事件通知照常（on_kick 默认开）
+    assert any(c == "kick" for c, _ in e.notifier.sent)
+    # 踢人者拉黑（kick_block_user 默认开）
+    assert [c[3] for c in e.blacklist.user_calls] == ["kick"]
+    assert e.blacklist.user_calls[0][0] == "999"
+    # 已不在群：不得尝试发群消息/退群
+    assert "send_group_msg" not in e.client.actions()
+    assert "set_group_leave" not in e.client.actions()
+
+
+async def test_kick_beyond_quick_window_uses_kick_block(env_factory) -> None:
+    e = await env_factory()
+    now = int(time.time())
+    window = e.cfg.abuse.quick_kick_minutes * 60
+    await e.store.add_group_event("777", "20000", "join", "999", now=now - window - 3600)
+    await e.svc.handle_notice(notice("group_decrease", sub_type="kick_me"), e.event)
+    assert [c[3] for c in e.blacklist.group_calls] == ["kick"]  # 非秒踢：source=kick（§9.3）
+    assert [c for c, _ in e.notifier.sent] == ["kick"]
+    assert await e.store.count_group_events("777", "20000", ["kick_me"], 0) == 1
+
+
+async def test_kick_unknown_join_time_skips_quick_kick(env_factory) -> None:
+    e = await env_factory()
+    await e.svc.handle_notice(notice("group_decrease", sub_type="kick_me"), e.event)
+    # 无 tos 行、无 join 事件 -> 秒踢规则跳过（§9.1），走 kick_block
+    assert [c[3] for c in e.blacklist.group_calls] == ["kick"]
+
+
+async def test_kick_block_disabled_only_notifies(env_factory) -> None:
+    e = await env_factory({"risk": {"kick_block_user": False, "kick_block_group": False}})
+    await e.svc.handle_notice(notice("group_decrease", sub_type="kick_me"), e.event)
+    assert e.blacklist.group_calls == []
+    assert e.blacklist.user_calls == []
+    assert [c for c, _ in e.notifier.sent] == ["kick"]
+
+
+async def test_quick_kick_uses_tos_joined_at(env_factory) -> None:
+    e = await env_factory()
+    now = int(time.time())
+    await e.store.upsert_tos_reset("777", "20000", "qq_main", "测试群", "pending", None, now=now - 120)
+    await e.svc.handle_notice(notice("group_decrease", sub_type="kick_me"), e.event)
+    assert [c[3] for c in e.blacklist.group_calls] == ["abuse"]  # joined_at 取 tos_status（§9.1）
