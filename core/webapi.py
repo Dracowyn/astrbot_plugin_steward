@@ -32,6 +32,21 @@ class WebApi:
     def _page_size(self) -> int:
         return int(self._s.cfg.output.page_size)
 
+    @staticmethod
+    def _ok(payload: Any):
+        """列表类响应统一信封（HIGH-2）。
+
+        Dashboard Bridge（dashboard/src/views/PluginPagePage.vue）向前端交付的是
+        `body.data ?? body`：当 HTTP body 顶层含非空 data 键时，只把内层 data 交
+        给前端。列表 handler 的 payload 本身就带 data/page/total/stale 等键，直接
+        落 body 会被 Bridge 拆成内层 data 数组，前端 resp.data/resp.page/resp.total
+        /resp.stale 全变 undefined（五个标签页全空、分页 undefined、roster 失效）。
+        这里把整个 payload 再包一层 {"status":"ok","data": payload}——Bridge 拆一层
+        后正好还原出原 payload，前端各字段全部对得上，前端零改动。/summary 与 6 个
+        POST 的 body 不含 data 键、走 Bridge 的 `?? body` 兜底，保持原样不改。
+        """
+        return json_response({"status": "ok", "data": payload})
+
     # ---------------- GET ----------------
 
     async def get_summary(self):
@@ -51,7 +66,7 @@ class WebApi:
         self_id = request.query.get("self_id") or None
         status = request.query.get("status") or None
         rows = await self._s.tos.list_status(self_id, status)
-        return json_response({"data": [h.tos_row_to_dict(r) for r in rows]})
+        return self._ok({"data": [h.tos_row_to_dict(r) for r in rows]})
 
     async def get_requests(self):
         """GET /requests：审批队列，支持 status/kind/self_id 过滤 + 分页。"""
@@ -74,7 +89,7 @@ class WebApi:
         }
         if total is not None:
             payload["total"] = total
-        return json_response(payload)
+        return self._ok(payload)
 
     async def get_blacklist(self):
         """GET /blacklist：黑名单列表（全局语义，不支持 self_id 过滤），分页。"""
@@ -82,7 +97,7 @@ class WebApi:
         page_size = h.clamp_page_size(request.query.get("page_size", 0, type=int), self._page_size())
         rows = await self._s.store.list_black()
         page_rows, total = h.paginate(rows, page, page_size)
-        return json_response(
+        return self._ok(
             {
                 "data": [h.black_row_to_dict(r) for r in page_rows],
                 "page": page,
@@ -102,7 +117,7 @@ class WebApi:
         page = h.clamp_page(request.query.get("page", 1, type=int))
         page_size = h.clamp_page_size(request.query.get("page_size", 0, type=int), self._page_size())
         rows = await self._s.store.list_audit(page=page, page_size=page_size, action=action, source=source)
-        return json_response(
+        return self._ok(
             {"data": [h.audit_row_to_dict(r) for r in rows], "page": page, "page_size": page_size}
         )
 
@@ -127,9 +142,9 @@ class WebApi:
             if cached is None:
                 return error_response("账号不在线或协议端未连接，且无历史缓存。", status_code=502)
             data, _stale = cached
-            return json_response({"data": data, "stale": True})
+            return self._ok({"data": data, "stale": True})
         cache.set(self_id, data)
-        return json_response({"data": data, "stale": False})
+        return self._ok({"data": data, "stale": False})
 
     # ---------------- POST ----------------
 
