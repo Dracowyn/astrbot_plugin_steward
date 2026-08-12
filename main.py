@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Awaitable, Callable, MutableMapping
+from typing import Any
 
-from astrbot.api import AstrBotConfig
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 
 from .core import texts
@@ -33,11 +36,53 @@ from .core.events import NoticeEvent, parse_raw
 from .core.notify import Notifier
 from .core.roster import BatchResult, RosterError, RosterService, parse_id_list, parse_page
 from .core.store import Store
+from .core.tos import (
+    STATUS_AGREED,
+    STATUS_EXEMPT,
+    STATUS_LEFT,
+    STATUS_PENDING,
+    InterceptDecision,
+    TosService,
+    collect_global_config_warnings,
+    extract_post_type,
+    is_approver_command,
+)
 
-RAW_DISPATCH_PRIORITY = 20000
+RAW_DISPATCHER_PRIORITY = 20000
+"""Plan 2 原始事件分流器优先级（DESIGN §4.1 第 1 条）；沿用 Plan 2 的值，仅更名
+以匹配 Plan 3 起统一的 `RAW_DISPATCHER_*` 命名，供 priority 自检基准复用。"""
+
 EXPIRE_SWEEP_INTERVAL_SECONDS = 600
 
+TOS_INTERCEPTOR_PRIORITY = 10000
+"""ToS 拦截器优先级（DESIGN §4.1 第 2 条）。必须写在最内层 filter 装饰器上。"""
+
+SCHEDULER_INTERVAL_SECONDS = 300
+"""统一后台调度周期（DESIGN §6.2「后台任务每 5 分钟」）。"""
+
+RAW_DISPATCHER_HANDLER = "on_raw_event"
+"""Plan 2 分流器的函数名——priority 自检的唯一引用点，落地命名不同时只改这里。"""
+
+APPROVER_COMMAND_NAMES = ("待审", "审批")
+"""审批员在 pending 群内仍可用的本插件指令名（DESIGN §6.3 第 4 条 / §8.1）。"""
+
+TOS_STATUS_CHOICES = (STATUS_PENDING, STATUS_AGREED, STATUS_EXEMPT, STATUS_LEFT)
+"""`条款状态` 指令可选的筛选值。"""
+
 NoticeHandler = Callable[[NoticeEvent, AstrMessageEvent], Awaitable[None]]
+
+
+def _format_tos_page(rows: list[Any], page: int, page_size: int) -> str:
+    """渲染条款状态分页文本（DESIGN §8.2：与群列表/好友列表同款分页风格）。"""
+    total = len(rows)
+    pages = max((total + page_size - 1) // page_size, 1)
+    page = min(max(page, 1), pages)
+    start = (page - 1) * page_size
+    lines = [f"条款状态（共 {total} 条，第 {page}/{pages} 页）"]
+    for row in rows[start : start + page_size]:
+        agreed = f" 同意人 {row.agreed_by}" if row.agreed_by else ""
+        lines.append(f"{row.group_id} {row.group_name or '（未知群名）'} [{row.status}]{agreed}")
+    return "\n".join(lines)
 
 
 class Steward(Star):
@@ -70,18 +115,29 @@ class Steward(Star):
     # ---------------- 生命周期 ----------------
 
     async def initialize(self) -> None:
-        """插件激活：开库、预热账号映射、模板校验、priority 自检、后台过期清理。"""
+        """插件激活：开库、预热账号映射、ToS 域装配、启动自检、后台调度与过期清理。"""
         data_dir = StarTools.get_data_dir("astrbot_plugin_steward")
         await self.store.open(data_dir / "steward.db")
         for self_id, platform_id in await self.accounts.list_accounts():
             self._platform_by_self[self_id] = platform_id
-        for bad_key in texts.validate_templates(self.cfg):
-            self.logger.warning("配置文案模板含非法占位符：%s", bad_key)
-        self._verify_dispatch_priority()
         self._spawn_bg(self._expire_sweep_loop())
+        # ---- ToS 域装配（Plan 3）----
+        self.tos = TosService(
+            self.store,
+            self.cfg,
+            self.notifier,
+            self._get_platform_client,
+            self._get_admins,
+        )
+        await self.tos.load_cache()
+        self._notice_handler = self._on_notice
+        self._run_startup_checks()
+        self._spawn(self._scheduler_loop(), "scheduler")
 
     async def terminate(self) -> None:
-        """插件禁用/重载：停后台任务与延迟任务、冲刷通知缓冲，最后关库。"""
+        """插件禁用/重载：停 ToS 域与后台任务、冲刷通知缓冲，最后关库。"""
+        # ---- ToS 域清理（Plan 3，DESIGN §4.3）----
+        self.tos.shutdown()  # 置就绪标志 False：残留调用立即按"缓存未就绪"放行
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
@@ -106,27 +162,6 @@ class Steward(Star):
                     self.logger.info("过期待审清理：%s 条置 expired", changed)
             except Exception as exc:  # noqa: BLE001 - 后台任务不因单轮异常退出（DESIGN §14）
                 self.logger.error("过期待审清理异常：%s", exc)
-
-    def _verify_dispatch_priority(self) -> None:
-        """DESIGN §4.1：读回注册表校验分流器实际 priority（防装饰器 kwargs 静默丢弃）。"""
-        try:
-            from astrbot.core.star.star_handler import star_handlers_registry
-
-            handlers = star_handlers_registry.get_handlers_by_module_name(self.__module__)
-            for handler in handlers:
-                if handler.handler_name != "on_raw_event":
-                    continue
-                actual = handler.extras_configs.get("priority", 0)
-                if actual != RAW_DISPATCH_PRIORITY:
-                    self.logger.error(
-                        "分流器 priority 自检失败：期望 %s 实际 %s——priority 必须写在最内层装饰器",
-                        RAW_DISPATCH_PRIORITY,
-                        actual,
-                    )
-                return
-            self.logger.error("分流器 priority 自检失败：注册表中未找到 on_raw_event")
-        except Exception as exc:  # noqa: BLE001 - 自检失败不阻断启动
-            self.logger.warning("priority 自检异常（跳过）：%s", exc)
 
     # ---------------- 依赖注入闭包（core 不 import astrbot 的边界，DESIGN §4.2） ----------------
 
@@ -163,7 +198,7 @@ class Steward(Star):
     # ---------------- 原始事件分流器（DESIGN §4.1 第 1 条） ----------------
 
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=RAW_DISPATCH_PRIORITY)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=RAW_DISPATCHER_PRIORITY)
     async def on_raw_event(self, event: AstrMessageEvent):
         """request/notice 原始事件入口：解析 → 分流 → 仅消费时 stop_event。"""
         try:
@@ -465,3 +500,317 @@ class Steward(Star):
                 f"approver_{op}", user_id, "", str(event.get_sender_id()), "command"
             )
         yield event.plain_result(message)
+
+    # ---------------- ToS 依赖注入闭包与受管任务（Plan 3，DESIGN §4.2/§4.3） ----------------
+
+    def _get_platform_client(self, platform_id: str) -> Any | None:
+        """platform_id → OneBot client（FRAMEWORK-NOTES §6）；不可用返回 None。
+
+        与既有 `_get_client(self_id)`（self_id → client，供 roster/approval 使用）
+        是两条不同的解析路径：TosService 落库存的是 platform_id（DESIGN §6），
+        因此这里直接以 platform_id 查平台实例，不经 `_platform_by_self` 二次换算。
+        """
+        try:
+            platform = self.context.get_platform_inst(platform_id)
+            return platform.get_client() if platform is not None else None
+        except Exception:
+            logger.exception("获取平台 %s 的 client 失败", platform_id)
+            return None
+
+    def _wake_prefixes(self) -> tuple[str, ...]:
+        """全局唤醒前缀（配置 wake_prefix，默认 ["/"]）。
+
+        条款指令要容忍 "/同意条款" 这类带前缀的变体（DESIGN §6.2），
+        读取失败或用户清空时回退 ("/",)——对指令匹配而言多一个前缀只是宽松超集。
+        """
+        try:
+            raw = self.context.get_config().get("wake_prefix") or []
+        except Exception:
+            logger.exception("读取 wake_prefix 失败，按默认 / 处理")
+            return ("/",)
+        if isinstance(raw, str):
+            raw = [raw]
+        prefixes = tuple(str(p) for p in raw if str(p).strip())
+        return prefixes or ("/",)
+
+    def _spawn(self, coro: Any, name: str) -> None:
+        """创建受管后台任务：强引用集合 + done callback 移除（DESIGN §4.3）。
+
+        复用 Plan 2 的 `self._bg_tasks` 单一任务集合（禁止两套并存）。
+        """
+        task = asyncio.create_task(coro, name=f"steward-{name}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("后台任务 %s 异常退出：%r", task.get_name(), exc)
+
+    async def _fetch_group_name(
+        self, platform_id: str, self_id: str, group_id: str
+    ) -> str:
+        """取群名用于条款文案与列表展示；失败返回空串（服务层退化为显示群号）。"""
+        client = self._get_platform_client(platform_id)
+        if client is None:
+            return ""
+        try:
+            info = await client.call_action(
+                "get_group_info", group_id=int(group_id), self_id=int(self_id)
+            )
+        except Exception:
+            logger.warning("get_group_info 失败：group=%s（群名留空）", group_id)
+            return ""
+        return str(info.get("group_name", "")) if isinstance(info, dict) else ""
+
+    # ---------------- notice 分流回调（Plan 2 装配点） ----------------
+
+    async def _on_notice(self, notice: NoticeEvent, event: AstrMessageEvent) -> None:
+        """Bot 自身入群 → 启动 ToS 流程（DESIGN §6.2）。
+
+        参数顺序 (notice, event) 匹配 `on_raw_event` 的实际调用约定
+        `await self._notice_handler(parsed, event)`（NoticeHandler 类型别名同序）。
+        Plan 4 在 handle_join 之前插入 §9.2 入群风控：命中即退群并 return，
+        不进入 ToS 流程（"先过风控，通过后 pending"）。
+        """
+        if notice.notice_type != "group_increase":
+            return
+        self_id = str(event.message_obj.self_id)
+        if str(notice.user_id) != self_id:
+            return  # 他人入群不归 ToS 管
+        group_id = str(notice.group_id or "")
+        if not group_id:
+            return
+        platform_id = event.get_platform_id()
+        await self.tos.handle_join(
+            group_id,
+            self_id,
+            platform_id,
+            await self._fetch_group_name(platform_id, self_id, group_id),
+            str(notice.operator_id or ""),
+        )
+
+    # ---------------- ToS 拦截器（DESIGN §4.1 第 2 条 / §6.3） ----------------
+
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    @filter.event_message_type(
+        filter.EventMessageType.GROUP_MESSAGE, priority=TOS_INTERCEPTOR_PRIORITY
+    )
+    async def tos_gate(self, event: AstrMessageEvent) -> None:
+        """ToS 拦截器：未同意条款的群禁用消息类功能。
+
+        priority 写在最内层装饰器上（FRAMEWORK-NOTES §2：外层 kwargs 被静默丢弃）。
+        整体 try/except：本函数是每条群消息的必经点，异常一律放行（DESIGN §14）。
+        """
+        try:
+            await self._tos_gate_inner(event)
+        except Exception:
+            logger.exception("ToS 拦截器异常，本条消息放行")
+
+    async def _tos_gate_inner(self, event: AstrMessageEvent) -> None:
+        if extract_post_type(event.message_obj.raw_message) != "message":
+            return  # notice/request 被适配器标为 GROUP_MESSAGE，不归拦截器管（§4.1）
+        group_id = str(event.get_group_id() or "")
+        if not group_id:
+            return
+        if not self.tos.ready:
+            # DESIGN §6.3：缓存未就绪（initialize 加载完成前 / terminate 之后）
+            # 放行且不计冷却，warning 由调用方记——decide_intercept 内另有同义兜底
+            logger.warning("ToS 缓存未就绪，群 %s 本条消息放行", group_id)
+            return
+        self_id = str(event.message_obj.self_id)
+        now = int(time.time())
+        decision = self._decide_tos(event, group_id, self_id, now)
+        if decision is InterceptDecision.RESET_LEFT:
+            await self.tos.on_reset_left(group_id, self_id, now=now)
+            self._spawn(self.tos.tick(now), "tos-reconcile")  # 触发一次对账
+            decision = self._decide_tos(event, group_id, self_id, now)  # 按 pending 重判
+        await self._apply_tos_decision(event, decision, group_id, self_id, now)
+
+    def _decide_tos(
+        self, event: AstrMessageEvent, group_id: str, self_id: str, now: int
+    ) -> InterceptDecision:
+        """拼装判定入参（判定逻辑全在 core，main 不做业务决策，DESIGN §4）。"""
+        text = event.message_str or ""
+        wake_prefixes = self._wake_prefixes()
+        return self.tos.intercept(
+            group_id,
+            self_id,
+            text,
+            is_bot_admin=event.is_admin(),
+            is_approver_cmd=is_approver_command(
+                text,
+                event.get_sender_id(),
+                self.cfg.approval.approvers,
+                APPROVER_COMMAND_NAMES,
+                wake_prefixes,
+            ),
+            is_at_or_wake=bool(getattr(event, "is_at_or_wake_command", False)),
+            now=now,
+            wake_prefixes=wake_prefixes,
+        )
+
+    async def _apply_tos_decision(
+        self,
+        event: AstrMessageEvent,
+        decision: InterceptDecision,
+        group_id: str,
+        self_id: str,
+        now: int,
+    ) -> None:
+        """执行判定结果；群内文案一律由 TosService 内部发送（此处只转发不重复发）。"""
+        if decision is InterceptDecision.PASS:
+            return
+        event.stop_event()  # 其余分支一律不再向下传播（DESIGN §6.3）
+        if decision is InterceptDecision.SWALLOW:
+            return
+        if decision is InterceptDecision.PROMPT:
+            await self.tos.on_prompt(group_id, self_id, now)
+            return
+        sender = event.get_sender_id()
+        if decision is InterceptDecision.HANDLE_AGREE:
+            result = await self.tos.agree(group_id, self_id, sender, via="command", now=now)
+        elif decision is InterceptDecision.HANDLE_REJECT:
+            result = await self.tos.reject(group_id, self_id, sender, via="command", now=now)
+        else:
+            return  # 自愈后仍非常规状态（行缺失/CAS 失败）→ 保守吞掉，等对账收敛
+        logger.info("ToS 指令：group=%s user=%s → %s", group_id, sender, result)
+
+    # ---------------- LLM 请求兜底钩子（DESIGN §4.1 第 3 条 / §16.3） ----------------
+
+    @filter.on_llm_request()
+    async def tos_llm_gate(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """框架内置"空 @ 唤醒"handler 优先级 ≈ maxsize，先于本插件拦截器执行，
+        裸 @Bot 仍会触发 LLM——此处按缓存复查，未同意条款的群直接阻断。
+
+        req 未使用，两参签名由框架约定（FRAMEWORK-NOTES §3）。
+        """
+        try:
+            if event.get_platform_name() != "aiocqhttp":
+                return
+            group_id = str(event.get_group_id() or "")
+            if not group_id or not self.cfg.tos.enabled or not self.tos.ready:
+                return
+            if event.is_admin():
+                return
+            status = self.tos.get_cached(group_id, str(event.message_obj.self_id))
+            if status is None or status in (STATUS_AGREED, STATUS_EXEMPT):
+                return
+            event.stop_event()
+            logger.info("群 %s 未同意服务条款（%s），已阻断 LLM 请求", group_id, status)
+        except Exception:
+            logger.exception("on_llm_request ToS 兜底钩子异常，放行")
+
+    # ---------------- 启动自检（DESIGN §4.1 / §13 / §16） ----------------
+
+    def _run_startup_checks(self) -> None:
+        """全部只 warning/error，不阻断插件加载。"""
+        global_cfg = self._global_config_mapping()
+        if global_cfg is None:
+            logger.warning("读取全局配置失败，跳过 §16 配置冲突自检")
+        else:
+            for warning in collect_global_config_warnings(global_cfg):
+                logger.warning("[配置冲突] %s", warning)
+        for key in texts.validate_templates(self.cfg):
+            logger.warning("[文案模板] %s 含非法占位符，该占位符将原样输出", key)
+        self._check_handler_priorities()
+
+    def _global_config_mapping(self) -> dict[str, Any] | None:
+        try:
+            return dict(self.context.get_config())
+        except Exception:
+            logger.exception("读取全局配置失败")
+            return None
+
+    def _check_handler_priorities(self) -> None:
+        """从注册表读回实际 priority 自检（DESIGN §4.1 实现纪律）。
+
+        filter 装饰器叠加时非最内层的 kwargs 会被静默丢弃（FRAMEWORK-NOTES §2）：
+        priority 失效不报错，只会让拦截器排到内置 handler 之后——必须启动即发现。
+        注册表属框架内部路径，导入失败只降级为跳过自检，不影响插件加载。
+        """
+        try:
+            from astrbot.core.star.star_handler import star_handlers_registry
+        except Exception:
+            logger.warning("无法导入 star_handlers_registry，跳过 priority 自检")
+            return
+        module = type(self).__module__
+        expected = {
+            "tos_gate": TOS_INTERCEPTOR_PRIORITY,
+            RAW_DISPATCHER_HANDLER: RAW_DISPATCHER_PRIORITY,
+        }
+        for name, want in expected.items():
+            md = star_handlers_registry.get_handler_by_full_name(f"{module}_{name}")
+            if md is None:
+                logger.error("handler %s 未注册，事件链不完整", name)
+                continue
+            got = md.extras_configs.get("priority", 0)
+            if got != want:
+                logger.error(
+                    "handler %s 的 priority 实际为 %s，期望 %s——"
+                    "请把 priority 写在最内层 filter 装饰器上",
+                    name,
+                    got,
+                    want,
+                )
+
+    # ---------------- 统一后台调度（DESIGN §4.3 / §6.2） ----------------
+
+    async def _scheduler_loop(self) -> None:
+        """每 300s 依次驱动各域 tick(now)；单域异常不影响其他域与后续轮次。
+
+        首轮延迟一个周期：插件 initialize 时协议端往往尚未连上，
+        此刻 get_group_list 必失败（对账逻辑会整轮跳过，白跑一轮）。
+        """
+        while True:
+            await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)
+            now = int(time.time())
+            for name, service in self._tick_services():
+                try:
+                    await service.tick(now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("后台任务 %s.tick 异常（下轮重试）", name)
+
+    def _tick_services(self) -> list[tuple[str, Any]]:
+        """实现了 `async def tick(self, now: int)` 的域服务。
+
+        挂载约定：Plan 4 的 risk/inspect 等服务实现同名方法后加入本表即接入调度。
+        """
+        candidates = (
+            ("tos", getattr(self, "tos", None)),
+            ("approval", getattr(self, "approval", None)),
+        )
+        return [(n, s) for n, s in candidates if s is not None and hasattr(s, "tick")]
+
+    # ---------------- ToS 管理指令（DESIGN §8.1：ADMIN） ----------------
+
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("条款状态")
+    async def cmd_tos_status(
+        self, event: AstrMessageEvent, status: str = "", page: int = 1
+    ):
+        """查询本账号各群的服务条款状态。
+
+        用法：条款状态 [pending|agreed|exempt|left] [页码]
+        只列当前账号（self_id）的数据——绝不静默跨账号展示（DESIGN §4.2）。
+        """
+        wanted = status.strip() or None
+        if wanted is not None and wanted not in TOS_STATUS_CHOICES:
+            yield event.plain_result(
+                f"未知状态：{status}（可选：{'/'.join(TOS_STATUS_CHOICES)}）"
+            )
+            return
+        self_id = str(event.message_obj.self_id)
+        rows = await self.tos.list_status(self_id=self_id, status=wanted)
+        if not rows:
+            yield event.plain_result(f"账号 {self_id} 暂无匹配的群条款记录")
+            return
+        yield await self._text_reply(
+            event, _format_tos_page(rows, page, self.cfg.output.page_size)
+        )
