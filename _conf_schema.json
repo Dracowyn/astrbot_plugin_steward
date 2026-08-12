@@ -1,0 +1,136 @@
+{
+  "tos": {
+    "type": "object",
+    "description": "服务条款（ToS）",
+    "items": {
+      "enabled": { "type": "bool", "description": "启用条款机制。关闭后消息拦截器放行，后台任务只对账、不提醒、不退群", "default": true },
+      "timeout_hours": { "type": "int", "description": "同意条款的超时时长（小时）。小于等于 0 为永不超时", "default": 72 },
+      "auto_leave_on_timeout": { "type": "bool", "description": "条款超时后自动退群（退群前发最后提醒）。关闭则永久等待", "default": true },
+      "remind_before_hours": { "type": "int", "description": "到期前多少小时发提醒。0 为不提前提醒。必须小于 timeout_hours，否则启动时夹紧并告警", "default": 12 },
+      "prompt_cooldown_minutes": { "type": "int", "description": "未同意条款的群内提示文案冷却（分钟），防刷", "default": 10 },
+      "enforce_existing": { "type": "bool", "description": "强制存量群走条款流程。开启：bootstrap 豁免群批量转 pending（每轮限速）；关闭：enforce 来源且仍 pending 的行回滚为 exempt", "default": false },
+      "admin_invite_auto_agree": { "type": "bool", "description": "Bot 全局管理员邀请入群时自动视为已同意条款（仅限全局管理员，审批员无此豁免）", "default": true },
+      "allow_reject_command": { "type": "bool", "description": "允许群主/群管理员用拒绝指令让 Bot 退群", "default": true },
+      "agree_command": { "type": "string", "description": "同意条款的指令文本（群内裸发，由拦截器匹配）", "default": "同意条款" },
+      "reject_command": { "type": "string", "description": "拒绝条款的指令文本", "default": "拒绝条款" }
+    }
+  },
+  "approval": {
+    "type": "object",
+    "description": "审批",
+    "items": {
+      "manage_group": { "type": "string", "description": "审批群群号。审批通知投递到该群；该群自动豁免条款。必须是仅含受信审批员的私密群", "default": "" },
+      "approvers": { "type": "list", "description": "审批员 QQ 号列表（多账号共用，不分账号）", "default": [] },
+      "auto_agree_friend": { "type": "bool", "description": "自动同意全部好友申请", "default": false },
+      "auto_reject_friend": { "type": "bool", "description": "自动拒绝全部好友申请（优先于自动同意）", "default": false },
+      "auto_agree_group": { "type": "bool", "description": "自动同意全部群邀请", "default": false },
+      "auto_reject_group": { "type": "bool", "description": "自动拒绝全部群邀请（优先于自动同意）", "default": false },
+      "notify_applicant": { "type": "bool", "description": "好友申请同意成功后延迟数秒尝试私聊欢迎语（失败仅记日志；拒绝场景不可达不尝试）", "default": false },
+      "flag_ttl_hours": { "type": "int", "description": "待审申请有效期（小时），过期自动置 expired（OneBot flag 会失效）", "default": 72 },
+      "renotify_cooldown_minutes": { "type": "int", "description": "同一来源重复申请的通知冷却（分钟），冷却内只更新记录不重复通知", "default": 30 },
+      "auto_block_after_rejects": { "type": "int", "description": "同一用户被拒绝达到该次数后自动拉黑。0 为关闭", "default": 0 }
+    }
+  },
+  "risk": {
+    "type": "object",
+    "description": "入群风控",
+    "items": {
+      "min_group_size": { "type": "int", "description": "允许加入的最小群人数。0 为不限", "default": 0 },
+      "max_group_size": { "type": "int", "description": "允许加入的最大群人数。0 为不限", "default": 0 },
+      "max_group_capacity": { "type": "int", "description": "Bot 可管理的群数量上限（审批阶段前置判定 + 入群兜底）。0 为不限", "default": 0 },
+      "max_ban_days": { "type": "int", "description": "被禁言超过该天数自动退群。0 为不限", "default": 0 },
+      "mutual_blacklist": { "type": "list", "description": "互斥成员 QQ 号列表：新群含任一成员则退群（群人数大于 2000 时跳过检查）", "default": [] },
+      "kick_block_user": { "type": "bool", "description": "被踢出群时自动拉黑操作人", "default": true },
+      "kick_block_group": { "type": "bool", "description": "被踢出群时自动拉黑该群", "default": true },
+      "leave_loop_threshold": { "type": "int", "description": "近 24 小时因风控退同一群达到该次数后自动拉黑该群（防邀请循环）", "default": 3 }
+    }
+  },
+  "abuse": {
+    "type": "object",
+    "description": "滥用行为风控（自动拉黑群）",
+    "items": {
+      "admin_toggle_enabled": { "type": "bool", "description": "启用反复设/撤管理员检测", "default": true },
+      "admin_toggle_threshold": { "type": "int", "description": "窗口内设/撤管理员合计达到该次数即判定滥用（4 = 两个完整来回）", "default": 4 },
+      "admin_toggle_window_minutes": { "type": "int", "description": "设/撤管理员检测的滑动窗口（分钟）", "default": 10 },
+      "quick_kick_enabled": { "type": "bool", "description": "启用拉群秒踢检测", "default": true },
+      "quick_kick_minutes": { "type": "int", "description": "入群后多少分钟内被踢判定为秒踢", "default": 10 },
+      "storm_window_minutes": { "type": "int", "description": "跨群协同攻击熔断的统计窗口（分钟）", "default": 30 },
+      "storm_threshold": { "type": "int", "description": "窗口内滥用拉黑达到该次数后通知进入摘要模式并告警", "default": 5 }
+    }
+  },
+  "notice": {
+    "type": "object",
+    "description": "群事件通知开关（只控通知，不控采集与自动动作）",
+    "items": {
+      "on_admin_set": { "type": "bool", "description": "被设为管理员时通知管理员", "default": true },
+      "on_admin_unset": { "type": "bool", "description": "被取消管理员时通知管理员", "default": true },
+      "on_ban": { "type": "bool", "description": "被禁言/解禁时通知管理员", "default": true },
+      "on_kick": { "type": "bool", "description": "被踢出群时通知管理员", "default": true },
+      "on_group_increase": { "type": "bool", "description": "加入新群时通知管理员", "default": true }
+    }
+  },
+  "blacklist": {
+    "type": "object",
+    "description": "黑名单连带动作",
+    "items": {
+      "on_block_group_leave": { "type": "bool", "description": "拉黑群时若任一账号在群，所有在群账号退群", "default": true },
+      "on_block_user_delete_friend": { "type": "bool", "description": "拉黑用户时若是好友则删除好友", "default": false }
+    }
+  },
+  "inspect": {
+    "type": "object",
+    "description": "抽查聊天记录（依赖 NapCat/Lagrange 扩展 API）",
+    "items": {
+      "enabled": { "type": "bool", "description": "启用抽查指令", "default": true },
+      "default_count": { "type": "int", "description": "抽查默认拉取条数（上限 100）", "default": 20 },
+      "batch_size": { "type": "int", "description": "合并转发分批大小", "default": 50 },
+      "new_group_check": { "type": "bool", "description": "新群条款豁免/同意后自动延迟抽查", "default": false },
+      "delay": { "type": "int", "description": "新群自动抽查延迟（秒）", "default": 30 }
+    }
+  },
+  "output": {
+    "type": "object",
+    "description": "输出",
+    "items": {
+      "render_as_image": { "type": "bool", "description": "列表类输出用 text_to_image 渲染为图片", "default": false },
+      "page_size": { "type": "int", "description": "列表分页大小", "default": 30 }
+    }
+  },
+  "retention": {
+    "type": "object",
+    "description": "数据保留（天）",
+    "items": {
+      "audit_log_days": { "type": "int", "description": "审计日志保留天数", "default": 90 },
+      "requests_days": { "type": "int", "description": "已决审批记录保留天数（pending 不清理）", "default": 30 },
+      "group_events_days": { "type": "int", "description": "群事件记录保留天数", "default": 7 }
+    }
+  },
+  "texts": {
+    "type": "object",
+    "description": "文案模板（留空使用内置默认；占位符用 {name} 形式，缺失时原样保留并告警）",
+    "items": {
+      "tos_prompt": { "type": "text", "description": "入群后群内条款提示。占位符：{group_name} {group_id} {timeout_hours} {agree_command} {reject_command}", "default": "" },
+      "tos_agreed": { "type": "text", "description": "条款同意后的群内确认。占位符：{group_name} {operator}", "default": "" },
+      "tos_rejected_farewell": { "type": "text", "description": "条款被拒绝后的告别文案。占位符：{group_name} {operator}", "default": "" },
+      "tos_reminder": { "type": "text", "description": "条款到期前提醒。占位符：{group_name} {remaining_hours} {agree_command}", "default": "" },
+      "tos_timeout_leave": { "type": "text", "description": "条款超时退群前的最后提醒。占位符：{group_name} {timeout_hours}", "default": "" },
+      "tos_waiting_hint": { "type": "text", "description": "pending 群内被 @ 或唤醒时的提示（带冷却）。占位符：{agree_command} {timeout_hours}", "default": "" },
+      "approval_notice": { "type": "text", "description": "新待审申请通知（不含 flag）。占位符：{request_id} {kind_text} {nickname} {user_id} {group_name} {group_id} {comment} {expire_hours}", "default": "" },
+      "approval_waiting": { "type": "text", "description": "待审数量摘要。占位符：{count}", "default": "" },
+      "approval_result": { "type": "text", "description": "审批结果回执（投递给审批群/审批员）。占位符：{request_id} {action_text} {operator} {reason}", "default": "" },
+      "notice_admin_set": { "type": "text", "description": "被设为管理员的管理员通知。占位符：{group_name} {group_id}", "default": "" },
+      "notice_admin_set_reply": { "type": "text", "description": "被设为管理员时的群内回应。留空不发（内置默认即空）。占位符：{group_name}", "default": "" },
+      "notice_admin_unset": { "type": "text", "description": "被取消管理员的管理员通知。占位符：{group_name} {group_id}", "default": "" },
+      "notice_admin_unset_reply": { "type": "text", "description": "被取消管理员时的群内回应。留空不发（内置默认即空）。占位符：{group_name}", "default": "" },
+      "notice_ban": { "type": "text", "description": "被禁言/解禁的管理员通知。占位符：{group_name} {group_id} {operator_id} {duration_text}", "default": "" },
+      "notice_kick": { "type": "text", "description": "被踢出群的管理员通知。占位符：{group_name} {group_id} {operator_id}", "default": "" },
+      "notice_group_increase": { "type": "text", "description": "加入新群的管理员通知。占位符：{group_name} {group_id} {operator_id}", "default": "" },
+      "notice_abuse": { "type": "text", "description": "滥用风控触发的管理员通知。占位符：{group_name} {group_id} {rule} {detail}", "default": "" },
+      "abuse_leave": { "type": "text", "description": "滥用风控退群前的群内文案。占位符：{rule}", "default": "" },
+      "risk_leave_blacklist": { "type": "text", "description": "群黑名单命中退群文案。占位符：{group_name} {group_id}", "default": "" },
+      "risk_leave_size": { "type": "text", "description": "群人数不符退群文案。占位符：{group_name} {group_id} {member_count} {min_size} {max_size}", "default": "" },
+      "risk_leave_capacity": { "type": "text", "description": "群容量上限退群文案。占位符：{capacity}", "default": "" },
+      "risk_leave_mutual": { "type": "text", "description": "互斥成员命中退群文案。占位符：{group_name} {group_id}", "default": "" }
+    }
+  }
+}

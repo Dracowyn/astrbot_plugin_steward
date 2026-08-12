@@ -114,3 +114,50 @@ def test_reload_picks_up_raw_changes() -> None:
     assert cfg.output.page_size == 30  # 快照语义
     cfg.reload()
     assert cfg.output.page_size == 50
+
+
+TEXT_KEYS = {
+    "tos_prompt",
+    "tos_agreed",
+    "tos_rejected_farewell",
+    "tos_reminder",
+    "tos_timeout_leave",
+    "tos_waiting_hint",
+    "approval_notice",
+    "approval_waiting",
+    "approval_result",
+    "notice_admin_set",
+    "notice_admin_set_reply",
+    "notice_admin_unset",
+    "notice_admin_unset_reply",
+    "notice_ban",
+    "notice_kick",
+    "notice_group_increase",
+    "notice_abuse",
+    "abuse_leave",
+    "risk_leave_blacklist",
+    "risk_leave_size",
+    "risk_leave_capacity",
+    "risk_leave_mutual",
+}
+
+
+def test_conf_schema_covers_all_groups_and_keys() -> None:
+    schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+    cfg = StewardConfig({})
+    expected_groups = {
+        "tos", "approval", "risk", "abuse", "notice",
+        "blacklist", "inspect", "output", "retention", "texts",
+    }
+    assert set(schema) == expected_groups
+    for group in expected_groups:
+        assert schema[group]["type"] == "object", group
+        assert "items" in schema[group], group
+    for group in sorted(expected_groups - {"texts"}):
+        attrs = {k for k in vars(getattr(cfg, group)) if not k.startswith("_")}
+        assert set(schema[group]["items"]) == attrs, f"schema.{group} 与 StewardConfig 不一致"
+    assert set(schema["texts"]["items"]) == TEXT_KEYS
+    for key, item in schema["texts"]["items"].items():
+        assert item["type"] == "text", key
+        assert item["default"] == "", key  # 留空用内置默认
+        assert "description" in item, key
