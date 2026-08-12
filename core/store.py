@@ -541,3 +541,102 @@ class Store:
         )
         await self.db.commit()
         return cursor.rowcount
+
+    # ---------------- blacklist ----------------
+
+    async def upsert_black(
+        self,
+        target_type: str,
+        target_id: str,
+        reason: str,
+        operator: str,
+        source: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """幂等拉黑：重复拉黑刷新 reason/operator/source，保留首次 created_at。
+
+        reason 若引用了用户可控文本，必须由调用方先经 texts.truncate_untrusted 净化。
+        """
+        ts = _now_or(now)
+        await self.db.execute(
+            """
+            INSERT INTO blacklist (target_type, target_id, reason, operator, source, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(target_type, target_id) DO UPDATE SET
+              reason = excluded.reason,
+              operator = excluded.operator,
+              source = excluded.source
+            """,
+            (target_type, target_id, reason, operator, source, ts),
+        )
+        await self.db.commit()
+
+    async def remove_black(self, target_type: str, target_id: str) -> bool:
+        cursor = await self.db.execute(
+            "DELETE FROM blacklist WHERE target_type = ? AND target_id = ?",
+            (target_type, target_id),
+        )
+        await self.db.commit()
+        return cursor.rowcount > 0
+
+    async def is_blacklisted(self, target_type: str, target_id: str) -> bool:
+        cursor = await self.db.execute(
+            "SELECT 1 FROM blacklist WHERE target_type = ? AND target_id = ?",
+            (target_type, target_id),
+        )
+        return await cursor.fetchone() is not None
+
+    async def list_black(self) -> list[BlackRow]:
+        cursor = await self.db.execute(
+            "SELECT * FROM blacklist ORDER BY created_at DESC, id DESC"
+        )
+        rows = await cursor.fetchall()
+        return [_black_row(r) for r in rows]
+
+    # ---------------- group_events ----------------
+
+    async def add_group_event(
+        self,
+        group_id: str,
+        self_id: str,
+        event_type: str,
+        operator_id: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        ts = _now_or(now)
+        await self.db.execute(
+            "INSERT INTO group_events (group_id, self_id, event_type, operator_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (group_id, self_id, event_type, operator_id, ts),
+        )
+        await self.db.commit()
+
+    async def count_group_events(
+        self, group_id: str, self_id: str, types: list[str], since_ts: int
+    ) -> int:
+        """滑动窗口计数（§9.1 滥用检测）。types 为空直接返回 0。"""
+        if not types:
+            return 0
+        placeholders = ", ".join("?" for _ in types)
+        cursor = await self.db.execute(
+            f"SELECT COUNT(*) AS n FROM group_events "
+            f"WHERE group_id = ? AND self_id = ? AND event_type IN ({placeholders}) "
+            f"AND created_at >= ?",
+            [group_id, self_id, *types, since_ts],
+        )
+        row = await cursor.fetchone()
+        return int(row["n"]) if row else 0
+
+    async def last_group_event(
+        self, group_id: str, self_id: str, event_type: str
+    ) -> GroupEventRow | None:
+        cursor = await self.db.execute(
+            "SELECT * FROM group_events "
+            "WHERE group_id = ? AND self_id = ? AND event_type = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (group_id, self_id, event_type),
+        )
+        row = await cursor.fetchone()
+        return _group_event_row(row) if row else None

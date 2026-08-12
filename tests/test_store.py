@@ -190,3 +190,52 @@ async def test_expire_stale_requests(store: Store) -> None:
     row_b = await store.get_request(b)
     assert row_a is not None and row_a.status == "expired"
     assert row_b is not None and row_b.status == "pending"
+
+
+# ---------------- blacklist ----------------
+
+
+async def test_upsert_black_idempotent_refreshes_reason(store: Store) -> None:
+    await store.upsert_black("group", "g1", "滥用", "10001", "abuse", now=100)
+    await store.upsert_black("group", "g1", "手动补充", "10002", "manual", now=200)
+    rows = await store.list_black()
+    assert len(rows) == 1
+    assert rows[0].reason == "手动补充"
+    assert rows[0].operator == "10002"
+    assert rows[0].source == "manual"
+    assert rows[0].created_at == 100  # 保留首次拉黑时间
+
+
+async def test_is_blacklisted_and_remove(store: Store) -> None:
+    assert await store.is_blacklisted("user", "u1") is False
+    await store.upsert_black("user", "u1", "", "10001", "manual")
+    assert await store.is_blacklisted("user", "u1") is True
+    assert await store.is_blacklisted("group", "u1") is False  # 类型隔离
+    assert await store.remove_black("user", "u1") is True
+    assert await store.remove_black("user", "u1") is False  # 重复删除
+    assert await store.is_blacklisted("user", "u1") is False
+
+
+# ---------------- group_events ----------------
+
+
+async def test_group_events_count_window(store: Store) -> None:
+    for ts in (100, 200, 300, 400):
+        await store.add_group_event("g1", "bot1", "admin_set", "op1", now=ts)
+    await store.add_group_event("g1", "bot1", "admin_unset", "op1", now=350)
+    await store.add_group_event("g2", "bot1", "admin_set", "op1", now=380)  # 其他群不计入
+    n = await store.count_group_events(
+        "g1", "bot1", ["admin_set", "admin_unset"], since_ts=250
+    )
+    assert n == 3  # set@300/400 + unset@350（滑动窗口，§9.1）
+    assert await store.count_group_events("g1", "bot1", [], since_ts=0) == 0
+
+
+async def test_last_group_event(store: Store) -> None:
+    assert await store.last_group_event("g1", "bot1", "join") is None
+    await store.add_group_event("g1", "bot1", "join", "inviter1", now=100)
+    await store.add_group_event("g1", "bot1", "join", "inviter2", now=200)
+    last = await store.last_group_event("g1", "bot1", "join")
+    assert last is not None
+    assert last.operator_id == "inviter2"
+    assert last.created_at == 200
