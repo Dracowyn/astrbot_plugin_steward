@@ -63,3 +63,171 @@ def test_build_text_digest_tail_lines() -> None:
     lines = digest.splitlines()
     assert len(lines) == 3
     assert lines[-1].endswith("第29条")
+
+
+# ---------------- InspectService ----------------
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.responses: dict[str, object] = {}
+        self.errors: set[str] = set()
+
+    async def call_action(self, action: str, **params: object):
+        self.calls.append((action, params))
+        if action in self.errors:
+            raise RuntimeError(f"{action} failed")
+        return self.responses.get(action)
+
+
+class FakeNotifier:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    async def send_admin(
+        self, text: str, category: str = "general", *, escalate_to_admins: bool = True
+    ) -> None:
+        self.sent.append((category, text))
+
+
+class FakeAudit:
+    def __init__(self) -> None:
+        self.rows: list[tuple[str, str, str, str, str]] = []
+
+    async def __call__(
+        self, action: str, target: str, detail: str, operator: str, source: str,
+        *, now: int | None = None,
+    ) -> None:
+        self.rows.append((action, target, detail, operator, source))
+
+
+class FakeEvent:
+    def __init__(self, fail_sends: int = 0) -> None:
+        self.sent: list[object] = []
+        self.fail_sends = fail_sends
+
+    def get_self_id(self) -> str:
+        return "20000"
+
+    def get_sender_id(self) -> str:
+        return "10001"
+
+    async def send(self, chain: object) -> None:
+        if self.fail_sends > 0:
+            self.fail_sends -= 1
+            raise RuntimeError("send failed")
+        self.sent.append(chain)
+
+
+def _service(cfg_overrides: dict | None = None):
+    cfg = StewardConfig(cfg_overrides or {})
+    client = FakeClient()
+    notifier = FakeNotifier()
+    audit = FakeAudit()
+    svc = InspectService(
+        cfg,
+        lambda _sid: client,
+        notifier,
+        audit_func=audit,
+        chain_builder=lambda batch: ("nodes", tuple(n["content"] for n in batch)),
+        plain_builder=lambda text: ("plain", text),
+    )
+    return SimpleNamespace(cfg=cfg, client=client, notifier=notifier, audit=audit, svc=svc)
+
+
+def test_clamp_count() -> None:
+    s = _service()
+    assert s.svc.clamp_count(0) == 20     # <=0 用 inspect.default_count
+    assert s.svc.clamp_count(-5) == 20
+    assert s.svc.clamp_count(7) == 7
+    assert s.svc.clamp_count(500) == 100  # 上限 100（§10）
+
+
+async def test_fetch_history_ok_and_malformed() -> None:
+    s = _service()
+    s.client.responses["get_group_msg_history"] = {"messages": [_msg(1, "hi")]}
+    assert len(await s.svc.fetch_history("20000", "777", 20)) == 1
+    s.client.responses["get_group_msg_history"] = {"unexpected": True}
+    assert await s.svc.fetch_history("20000", "777", 20) == []
+
+
+async def test_fetch_history_unsupported_raises() -> None:
+    s = _service()
+    s.client.errors.add("get_group_msg_history")
+    with pytest.raises(FeatureUnsupportedError):
+        await s.svc.fetch_history("20000", "777", 20)
+
+
+async def test_inspect_to_event_happy_path_batches_and_audits() -> None:
+    s = _service({"inspect": {"batch_size": 2}})
+    s.client.responses["get_group_list"] = [{"group_id": 777}]
+    s.client.responses["get_group_msg_history"] = {"messages": [_msg(i, f"m{i}") for i in range(3)]}
+    ev = FakeEvent()
+    await s.svc.inspect_to_event(ev, "777", 3)
+    assert ev.sent == [("nodes", ("m0", "m1")), ("nodes", ("m2",))]
+    assert s.audit.rows == [("inspect", "group:777", "抽查最近 3 条聊天记录", "10001", "command")]
+
+
+async def test_inspect_to_event_rejects_not_joined() -> None:
+    s = _service()
+    s.client.responses["get_group_list"] = [{"group_id": 888}]
+    ev = FakeEvent()
+    await s.svc.inspect_to_event(ev, "777", 5)
+    assert len(ev.sent) == 1
+    kind, text = ev.sent[0]
+    assert kind == "plain"
+    assert "未加入" in text
+    assert s.audit.rows == []  # 未读取记录不落 audit
+
+
+async def test_inspect_to_event_unsupported_api_prompts() -> None:
+    s = _service()
+    s.client.responses["get_group_list"] = [{"group_id": 777}]
+    s.client.errors.add("get_group_msg_history")
+    ev = FakeEvent()
+    await s.svc.inspect_to_event(ev, "777", 5)
+    kind, text = ev.sent[0]
+    assert kind == "plain"
+    assert "协议端" in text
+
+
+async def test_inspect_to_event_forward_failure_falls_back_to_digest() -> None:
+    s = _service()
+    s.client.responses["get_group_list"] = [{"group_id": 777}]
+    s.client.responses["get_group_msg_history"] = {"messages": [_msg(1, "重要内容")]}
+    ev = FakeEvent(fail_sends=1)  # 第一次（合并转发）发送失败
+    await s.svc.inspect_to_event(ev, "777", 5)
+    assert len(ev.sent) == 1
+    kind, text = ev.sent[0]
+    assert kind == "plain"
+    assert "重要内容" in text  # 降级纯文本摘要（§10）
+
+
+async def test_inspect_disabled() -> None:
+    s = _service({"inspect": {"enabled": False}})
+    ev = FakeEvent()
+    await s.svc.inspect_to_event(ev, "777", 5)
+    kind, text = ev.sent[0]
+    assert kind == "plain"
+    assert "未启用" in text
+    assert s.client.calls == []
+
+
+async def test_inspect_to_admin_sends_digest_via_notifier() -> None:
+    s = _service()
+    s.client.responses["get_group_msg_history"] = {"messages": [_msg(1, "新群消息")]}
+    await s.svc.inspect_to_admin("20000", "777", 10)
+    assert len(s.notifier.sent) == 1
+    category, text = s.notifier.sent[0]
+    assert category == "inspect"
+    assert "新群消息" in text
+    assert s.audit.rows == [("inspect", "group:777", "抽查最近 1 条聊天记录", "system", "auto")]
+
+
+async def test_inspect_to_admin_unsupported_is_silent() -> None:
+    s = _service()
+    s.client.errors.add("get_group_msg_history")
+    await s.svc.inspect_to_admin("20000", "777", 10)
+    assert s.notifier.sent == []
+    assert s.audit.rows == []
