@@ -46,10 +46,56 @@ class Notifier:
         self._flush_tasks: dict[str, asyncio.Task] = {}
         self._bg_tasks: set[asyncio.Task] = set()
 
+    def set_storm_mode(self, enabled: bool) -> None:
+        """风暴摘要模式（§9.1）：开启后除 storm 类别外全部按类计数缓冲。"""
+        if enabled == self._storm_mode:
+            return
+        self._storm_mode = enabled
+        if enabled:
+            self._storm_counts = {}
+            return
+        counts, self._storm_counts = self._storm_counts, {}
+        if not counts:
+            return
+        lines = [f"- {category}: {count} 条" for category, count in sorted(counts.items())]
+        summary = "【风暴模式结束，期间被合并的通知】\n" + "\n".join(lines)
+        self._spawn(self._deliver(summary))
+
     async def send_admin(
         self, text: str, category: str = "general", *, escalate_to_admins: bool = True
     ) -> None:
-        await self._deliver(text, escalate_to_admins)
+        if self._storm_mode and category != STORM_CATEGORY:
+            self._storm_counts[category] = self._storm_counts.get(category, 0) + 1
+            return
+        now = self._clock()
+        last = self._last_sent.get(category)
+        if last is None or now - last >= self._window:
+            self._last_sent[category] = now
+            await self._deliver(text, escalate_to_admins)
+            return
+        self._pending.setdefault(category, []).append((text, escalate_to_admins))
+        if category not in self._flush_tasks:
+            delay = self._window - (now - last)
+            self._flush_tasks[category] = asyncio.create_task(
+                self._flush_later(category, delay)
+            )
+
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _flush_later(self, category: str, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._flush_tasks.pop(category, None)
+        entries = self._pending.pop(category, [])
+        if not entries:
+            return
+        self._last_sent[category] = self._clock()
+        await self._deliver(
+            self._merge([text for text, _ in entries]),
+            any(escalate for _, escalate in entries),
+        )
 
     async def close(self) -> None:
         """terminate 时调用：停掉延迟任务、等待后台投递、不丢缓冲通知。"""
