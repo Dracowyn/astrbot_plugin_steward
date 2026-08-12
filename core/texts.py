@@ -18,7 +18,7 @@ NICKNAME_LIMIT = 200
 GROUP_NAME_LIMIT = 200
 COMMENT_LIMIT = 500
 
-# 22 个模板 key 与 _conf_schema.json texts 组一一对应（有一致性测试守卫）。
+# 26 个模板 key 与 _conf_schema.json texts 组一一对应（有一致性测试守卫）。
 # notice_admin_set_reply / notice_admin_unset_reply 内置默认为空：
 # §9.3 "群内回应 reply 文案留空不发"，配置非空才启用群内回应。
 DEFAULT_TEXTS: dict[str, str] = {
@@ -77,6 +77,27 @@ DEFAULT_TEXTS: dict[str, str] = {
     ),
     "risk_leave_capacity": "机器人管理的群数量已达上限（{capacity}），暂无法加入本群，将自动退出。",
     "risk_leave_mutual": "本群包含互斥名单成员，机器人将退出。",
+    # ---- 自主决策（DESIGN §17） ----
+    "autonomy_mute_inform": (
+        "你已被暂时屏蔽（档位 {tier}），我不会再回应你的消息，"
+        "预计 {until_text} 自动解除。如有异议请联系机器人管理员。"
+    ),
+    "autonomy_mute_notice": (
+        "【自主屏蔽】用户 {user_id} 已被屏蔽（档位 {tier}，至 {until_text}）。\n"
+        "理由：{reason}\n触发摘要：{trigger_summary}\n"
+        "如需撤销请发送「解除屏蔽 {user_id}」。"
+    ),
+    "autonomy_leave_proposal_notice": (
+        "【退群提议 #{request_id}】机器人请求退出群 {group_name}（{group_id}）。\n"
+        "理由：{reason}\n触发摘要：{trigger_summary}\n"
+        "回复「审批 同意/拒绝 {request_id}」处理。"
+    ),
+    "autonomy_mute_proposal_notice": (
+        "【屏蔽提议 #{request_id}】自主屏蔽已触发频率熔断（{limit_text}），"
+        "改为提交提议：拟屏蔽用户 {user_id}（档位 {tier}）。\n"
+        "理由：{reason}\n触发摘要：{trigger_summary}\n"
+        "回复「审批 同意/拒绝 {request_id}」处理。"
+    ),
 }
 
 

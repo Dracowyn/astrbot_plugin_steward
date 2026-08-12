@@ -158,6 +158,20 @@ class RetentionConfig:
         self.group_events_days: int = _get_int(raw, "group_events_days", 7)
 
 
+class AutonomyConfig:
+    """自主决策域（DESIGN §17.7）。默认 enabled=False——保守发布，需显式开启。"""
+
+    def __init__(self, raw: Mapping[str, Any]) -> None:
+        self.enabled: bool = _get_bool(raw, "enabled", False)
+        self.terminate_enabled: bool = _get_bool(raw, "terminate_enabled", True)
+        self.leave_proposal_enabled: bool = _get_bool(raw, "leave_proposal_enabled", True)
+        self.guidelines: str = _get_str(raw, "guidelines", "")
+        self.tiers: str = _get_str(raw, "tiers", "1h,24h,168h")
+        self.hourly_limit: int = _get_int(raw, "hourly_limit", 3)
+        self.daily_limit: int = _get_int(raw, "daily_limit", 10)
+        self.proposal_cooldown_hours: int = _get_int(raw, "proposal_cooldown_hours", 24)
+
+
 class TextsConfig:
     """文案覆盖组：只存用户配置，内置默认在 core/texts.py。"""
 
@@ -187,6 +201,7 @@ class StewardConfig:
         self.inspect = InspectConfig(_section(raw, "inspect"))
         self.output = OutputConfig(_section(raw, "output"))
         self.retention = RetentionConfig(_section(raw, "retention"))
+        self.autonomy = AutonomyConfig(_section(raw, "autonomy"))
         self.texts = TextsConfig(_section(raw, "texts"))
 
     def save(self) -> None:

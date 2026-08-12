@@ -52,7 +52,25 @@ def test_defaults_from_empty_mapping() -> None:
     assert cfg.retention.audit_log_days == 90
     assert cfg.retention.requests_days == 30
     assert cfg.retention.group_events_days == 7
+    assert cfg.autonomy.enabled is False          # 保守发布（DESIGN §17.7）
+    assert cfg.autonomy.terminate_enabled is True
+    assert cfg.autonomy.leave_proposal_enabled is True
+    assert cfg.autonomy.guidelines == ""
+    assert cfg.autonomy.tiers == "1h,24h,168h"
+    assert cfg.autonomy.hourly_limit == 3
+    assert cfg.autonomy.daily_limit == 10
+    assert cfg.autonomy.proposal_cooldown_hours == 24
     assert cfg.texts.get("tos_prompt") == ""
+
+
+def test_autonomy_overrides_and_type_fallback() -> None:
+    cfg = StewardConfig(
+        {"autonomy": {"enabled": True, "tiers": "30m,2h", "hourly_limit": "5", "daily_limit": "x"}}
+    )
+    assert cfg.autonomy.enabled is True
+    assert cfg.autonomy.tiers == "30m,2h"
+    assert cfg.autonomy.hourly_limit == 5     # 数字字符串可解析
+    assert cfg.autonomy.daily_limit == 10     # 非法值回退默认
 
 
 def test_overrides_and_type_coercion() -> None:
@@ -139,6 +157,10 @@ TEXT_KEYS = {
     "risk_leave_size",
     "risk_leave_capacity",
     "risk_leave_mutual",
+    "autonomy_mute_inform",
+    "autonomy_mute_notice",
+    "autonomy_leave_proposal_notice",
+    "autonomy_mute_proposal_notice",
 }
 
 
@@ -147,7 +169,7 @@ def test_conf_schema_covers_all_groups_and_keys() -> None:
     cfg = StewardConfig({})
     expected_groups = {
         "tos", "approval", "risk", "abuse", "notice",
-        "blacklist", "inspect", "output", "retention", "texts",
+        "blacklist", "inspect", "output", "retention", "autonomy", "texts",
     }
     assert set(schema) == expected_groups
     for group in expected_groups:

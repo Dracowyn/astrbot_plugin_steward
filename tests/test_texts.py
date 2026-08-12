@@ -25,7 +25,7 @@ REPLY_KEYS = {"notice_admin_set_reply", "notice_admin_unset_reply"}
 
 
 def test_default_texts_cover_all_keys() -> None:
-    assert len(DEFAULT_TEXTS) == 22
+    assert len(DEFAULT_TEXTS) == 26
     for key, value in DEFAULT_TEXTS.items():
         if key in REPLY_KEYS:
             assert value == "", key  # §9.3：reply 文案默认留空不发
@@ -138,3 +138,30 @@ def test_validate_templates_reply_allows_documented_placeholders() -> None:
     assert validate_templates(ok) == []
     bad = StewardConfig({"texts": {"notice_admin_unset_reply": "{operator} 撤了我"}})
     assert validate_templates(bad) == ["notice_admin_unset_reply"]
+
+
+def test_autonomy_templates_render_with_documented_placeholders() -> None:
+    cfg = StewardConfig({})
+    inform = render(cfg, "autonomy_mute_inform", tier="24h", until_text="2026-08-14 10:00")
+    assert "24h" in inform and "2026-08-14 10:00" in inform
+    notice = render(
+        cfg, "autonomy_mute_notice", user_id="10001", tier="24h",
+        until_text="2026-08-14 10:00", reason="连续辱骂", trigger_summary="（摘要）",
+    )
+    assert "10001" in notice and "连续辱骂" in notice
+    assert "{" not in notice  # 全部占位符都被填满，无遗漏
+
+
+def test_autonomy_proposal_templates_render() -> None:
+    cfg = StewardConfig({})
+    leave = render(
+        cfg, "autonomy_leave_proposal_notice", request_id=7, group_id="1001",
+        group_name="测试群", reason="持续骚扰", trigger_summary="（摘要）",
+    )
+    assert "#7" in leave or "7" in leave
+    mute = render(
+        cfg, "autonomy_mute_proposal_notice", request_id=8, user_id="10001",
+        tier="1h", reason="r", trigger_summary="s", limit_text="每小时上限 3",
+    )
+    assert "每小时上限 3" in mute
+    assert "{" not in leave and "{" not in mute

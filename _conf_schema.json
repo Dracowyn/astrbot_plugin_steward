@@ -105,6 +105,20 @@
       "group_events_days": { "type": "int", "description": "群事件记录保留天数", "default": 7 }
     }
   },
+  "autonomy": {
+    "type": "object",
+    "description": "自主决策（Bot 人格的有限自卫能力，默认关闭）",
+    "items": {
+      "enabled": { "type": "bool", "description": "启用自主决策域总开关。关闭时不注入自卫准则、不执行屏蔽拦截，两个自主工具直接返回未启用", "default": false },
+      "terminate_enabled": { "type": "bool", "description": "允许 Bot 自主终止对话（全局屏蔽当前对话者，到期自动解除）", "default": true },
+      "leave_proposal_enabled": { "type": "bool", "description": "允许 Bot 提交退群提议（进入待审队列，需管理员批准后才退群）", "default": true },
+      "guidelines": { "type": "text", "description": "自卫准则文本，随系统提示注入 LLM。留空使用内置默认（连续辱骂/骚扰/刻意诱导违规，单条消息不足以判定）", "default": "" },
+      "tiers": { "type": "string", "description": "屏蔽时长档位，逗号分隔，支持 m/h/d 单位（如 30m,1h,24h,7d）。单档夹紧到 1 分钟~30 天；非法档位忽略，全部非法则回退默认", "default": "1h,24h,168h" },
+      "hourly_limit": { "type": "int", "description": "每小时自主屏蔽次数上限，超限后自动降级为屏蔽提议并告警。0 为不限", "default": 3 },
+      "daily_limit": { "type": "int", "description": "每日自主屏蔽次数上限，超限后自动降级为屏蔽提议并告警。0 为不限", "default": 10 },
+      "proposal_cooldown_hours": { "type": "int", "description": "退群提议被拒绝后，同一群多少小时内不再重复提议（防骚扰管理员）", "default": 24 }
+    }
+  },
   "texts": {
     "type": "object",
     "description": "文案模板（留空使用内置默认；占位符用 {name} 形式，缺失时原样保留并告警）",
@@ -130,7 +144,11 @@
       "risk_leave_blacklist": { "type": "text", "description": "群黑名单命中退群文案。占位符：{group_name} {group_id}", "default": "" },
       "risk_leave_size": { "type": "text", "description": "群人数不符退群文案。占位符：{group_name} {group_id} {member_count} {min_size} {max_size}", "default": "" },
       "risk_leave_capacity": { "type": "text", "description": "群容量上限退群文案。占位符：{capacity}", "default": "" },
-      "risk_leave_mutual": { "type": "text", "description": "互斥成员命中退群文案。占位符：{group_name} {group_id}", "default": "" }
+      "risk_leave_mutual": { "type": "text", "description": "互斥成员命中退群文案。占位符：{group_name} {group_id}", "default": "" },
+      "autonomy_mute_inform": { "type": "text", "description": "被自主屏蔽的用户首次触发时收到的一次性告知（之后完全静默）。占位符：{tier} {until_text}", "default": "" },
+      "autonomy_mute_notice": { "type": "text", "description": "自主屏蔽后给管理员的通知。占位符：{user_id} {tier} {until_text} {reason} {trigger_summary}", "default": "" },
+      "autonomy_leave_proposal_notice": { "type": "text", "description": "退群提议入队后给管理员的通知。占位符：{request_id} {group_id} {group_name} {reason} {trigger_summary}", "default": "" },
+      "autonomy_mute_proposal_notice": { "type": "text", "description": "自主屏蔽触发频率熔断、降级为屏蔽提议时给管理员的通知。占位符：{request_id} {user_id} {tier} {reason} {trigger_summary} {limit_text}", "default": "" }
     }
   }
 }
