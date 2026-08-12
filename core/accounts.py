@@ -12,7 +12,7 @@ import asyncio
 import json
 import logging
 
-from core.store import Store
+from .store import Store
 
 logger = logging.getLogger(__name__)
 
