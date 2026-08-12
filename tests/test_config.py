@@ -1,0 +1,116 @@
+"""core/config.py 单元测试：默认值 / 覆盖 / 类型容错 / 夹紧 / save。"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+from core.config import StewardConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_defaults_from_empty_mapping() -> None:
+    cfg = StewardConfig({})
+    assert cfg.tos.enabled is True
+    assert cfg.tos.timeout_hours == 72
+    assert cfg.tos.auto_leave_on_timeout is True
+    assert cfg.tos.remind_before_hours == 12
+    assert cfg.tos.prompt_cooldown_minutes == 10
+    assert cfg.tos.enforce_existing is False
+    assert cfg.tos.admin_invite_auto_agree is True
+    assert cfg.tos.allow_reject_command is True
+    assert cfg.tos.agree_command == "同意条款"
+    assert cfg.tos.reject_command == "拒绝条款"
+    assert cfg.approval.manage_group == ""
+    assert cfg.approval.approvers == []
+    assert cfg.approval.auto_agree_friend is False
+    assert cfg.approval.notify_applicant is False
+    assert cfg.approval.flag_ttl_hours == 72
+    assert cfg.approval.renotify_cooldown_minutes == 30
+    assert cfg.approval.auto_block_after_rejects == 0
+    assert cfg.risk.min_group_size == 0
+    assert cfg.risk.mutual_blacklist == []
+    assert cfg.risk.kick_block_user is True
+    assert cfg.risk.leave_loop_threshold == 3
+    assert cfg.abuse.admin_toggle_threshold == 4
+    assert cfg.abuse.admin_toggle_window_minutes == 10
+    assert cfg.abuse.quick_kick_minutes == 10
+    assert cfg.abuse.storm_window_minutes == 30
+    assert cfg.abuse.storm_threshold == 5
+    assert cfg.notice.on_admin_set is True
+    assert cfg.notice.on_kick is True
+    assert cfg.blacklist.on_block_group_leave is True
+    assert cfg.blacklist.on_block_user_delete_friend is False
+    assert cfg.inspect.default_count == 20
+    assert cfg.inspect.batch_size == 50
+    assert cfg.inspect.new_group_check is False
+    assert cfg.inspect.delay == 30
+    assert cfg.output.render_as_image is False
+    assert cfg.output.page_size == 30
+    assert cfg.retention.audit_log_days == 90
+    assert cfg.retention.requests_days == 30
+    assert cfg.retention.group_events_days == 7
+    assert cfg.texts.get("tos_prompt") == ""
+
+
+def test_overrides_and_type_coercion() -> None:
+    cfg = StewardConfig(
+        {
+            "tos": {"enabled": False, "timeout_hours": "48"},
+            "approval": {"approvers": [10001, "10002"], "manage_group": 123456},
+            "texts": {"tos_prompt": "自定义条款文案"},
+        }
+    )
+    assert cfg.tos.enabled is False
+    assert cfg.tos.timeout_hours == 48
+    assert cfg.approval.approvers == ["10001", "10002"]
+    assert cfg.approval.manage_group == "123456"
+    assert cfg.texts.get("tos_prompt") == "自定义条款文案"
+
+
+def test_bad_types_fall_back_to_defaults() -> None:
+    cfg = StewardConfig({"tos": {"timeout_hours": "abc"}, "approval": "not-a-mapping"})
+    assert cfg.tos.timeout_hours == 72
+    assert cfg.approval.approvers == []
+
+
+def test_remind_before_hours_clamped(caplog) -> None:
+    with caplog.at_level(logging.WARNING):
+        cfg = StewardConfig({"tos": {"timeout_hours": 10, "remind_before_hours": 24}})
+    assert cfg.tos.remind_before_hours == 9
+    assert any("remind_before_hours" in r.getMessage() for r in caplog.records)
+
+
+def test_no_clamp_when_never_timeout() -> None:
+    cfg = StewardConfig({"tos": {"timeout_hours": 0, "remind_before_hours": 24}})
+    assert cfg.tos.remind_before_hours == 24  # 永不超时则不夹紧
+
+
+def test_save_calls_save_config_when_available() -> None:
+    class FakeAstrBotConfig(dict):
+        def __init__(self) -> None:
+            super().__init__()
+            self.saved = 0
+
+        def save_config(self) -> None:
+            self.saved += 1
+
+    raw = FakeAstrBotConfig()
+    cfg = StewardConfig(raw)
+    cfg.save()
+    assert raw.saved == 1
+
+
+def test_save_noop_on_plain_dict() -> None:
+    StewardConfig({}).save()  # 不抛异常即通过
+
+
+def test_reload_picks_up_raw_changes() -> None:
+    raw: dict = {"output": {"page_size": 30}}
+    cfg = StewardConfig(raw)
+    raw["output"]["page_size"] = 50
+    assert cfg.output.page_size == 30  # 快照语义
+    cfg.reload()
+    assert cfg.output.page_size == 50
