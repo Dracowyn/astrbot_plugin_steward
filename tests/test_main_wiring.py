@@ -137,6 +137,10 @@ def test_gate_handles_reset_left_before_dispatch() -> None:
 
 
 def test_llm_request_hook_registered_once_and_stops_pending() -> None:
+    """Plan 6：钩子改名扩展为 llm_request_gate，仍须是唯一的 on_llm_request 注册点，
+    委托给 _autonomy_mute_gate / _tos_llm_gate（get_cached/stop_event 的具体断言
+    已下沉到二者各自的测试：test_llm_gate_checks_mute_before_tos /
+    test_mute_gate_stops_event_and_informs_once）。"""
     hooks = [
         fn
         for fn in FUNCS.values()
@@ -144,8 +148,8 @@ def test_llm_request_hook_registered_once_and_stops_pending() -> None:
     ]
     assert len(hooks) == 1
     src = ast.unparse(hooks[0])
-    assert "get_cached" in src
-    assert "stop_event" in src
+    assert "_autonomy_mute_gate" in src
+    assert "_tos_llm_gate" in src
     assert "except Exception" in src  # 钩子异常同样放行
 
 
@@ -269,3 +273,90 @@ def test_tos_status_command_is_admin_only() -> None:
 def test_main_has_no_placeholder_markers() -> None:
     for marker in ("T" + "ODO", "FIX" + "ME", "NotImplementedError", "pass  #"):
         assert marker not in SOURCE, f"main.py 残留占位符：{marker}"
+
+
+# ---------------- Plan 6：自主决策域装配纪律（DESIGN §17） ----------------
+
+
+def test_autonomy_services_wired_in_initialize() -> None:
+    src = _src("initialize")
+    for expected in (
+        "MuteService(", "ProposalService(",
+        "self.mutes.proposals = self.proposals",
+        "self.proposals.mute = self.mutes",
+        "self.approval.proposal_executor = self.proposals",
+    ):
+        assert expected in src, f"initialize 缺少 {expected}"
+
+
+def test_mute_service_joins_scheduler_tick() -> None:
+    assert "'mutes'" in _src("_tick_services") or '"mutes"' in _src("_tick_services")
+
+
+def test_llm_gate_checks_mute_before_tos() -> None:
+    src = _src("llm_request_gate")
+    assert src.index("_autonomy_mute_gate") < src.index("_tos_llm_gate")
+    assert "_inject_guidelines" in src
+    assert "except Exception" in src
+
+
+def test_mute_gate_stops_event_and_informs_once() -> None:
+    src = _src("_autonomy_mute_gate")
+    assert "check_blocked" in src
+    assert "event.send" in src        # 钩子不能 yield（FRAMEWORK-NOTES §2）
+    assert "stop_event" in src
+    assert "is_admin" in src          # 管理员不可被屏蔽
+
+
+def test_guideline_injection_respects_master_switch() -> None:
+    src = _src("_inject_guidelines")
+    assert "autonomy.enabled" in src
+    assert "build_system_injection" in src
+    assert "system_prompt" in src
+
+
+def test_no_pipeline_interceptor_added_for_mutes() -> None:
+    """HIGH-1 教训：屏蔽只在 on_llm_request 层执行，不得新增消息管道拦截器。"""
+    gate_names = {"tos_gate"}
+    for name, fn in FUNCS.items():
+        if name in gate_names or name == "on_raw_event":
+            continue
+        decos = [ast.unparse(d) for d in fn.decorator_list]
+        if any("event_message_type" in d for d in decos):
+            raise AssertionError(f"意外新增消息管道 handler：{name}")
+
+
+AUTONOMY_TOOLS = ("steward_terminate_conversation", "steward_propose_leave_group")
+
+
+def test_autonomy_tools_registered_as_llm_tools() -> None:
+    for name in AUTONOMY_TOOLS:
+        assert name in FUNCS, f"缺少工具 {name}"
+        assert any(_deco_name(d) == "llm_tool" for d in FUNCS[name].decorator_list)
+
+
+def test_autonomy_tools_skip_is_admin_by_design() -> None:
+    """DESIGN §17.1 设计例外：本域两工具不做 is_admin 校验，但必须校验平台。"""
+    for name in AUTONOMY_TOOLS:
+        src = _src(name)
+        assert "is_admin" not in src, f"{name} 不得做 is_admin 校验（DESIGN §17.1）"
+        assert "_llm_guard" not in src, f"{name} 不得复用含 is_admin 的 _llm_guard"
+        assert "check_platform" in src, f"{name} 缺少平台校验"
+
+
+def test_autonomy_tools_take_no_target_parameter() -> None:
+    """防注入第一护栏：目标恒取 event 上下文，签名里不得出现目标参数。"""
+    banned = {"user_id", "target_id", "group_id", "target", "qq"}
+    for name in AUTONOMY_TOOLS:
+        args = {a.arg for a in FUNCS[name].args.args} - {"self", "event"}
+        assert not (args & banned), f"{name} 出现目标参数：{sorted(args & banned)}"
+    assert "get_sender_id" in _src("steward_terminate_conversation")
+    assert "get_group_id" in _src("steward_propose_leave_group")
+
+
+def test_mute_commands_are_admin_only() -> None:
+    for name in ("cmd_list_mutes", "cmd_unmute"):
+        decos = FUNCS[name].decorator_list
+        assert "permission_type" in [_deco_name(d) for d in decos]
+        assert any("ADMIN" in ast.unparse(d) for d in decos)
+        assert any("AIOCQHTTP" in ast.unparse(d) for d in decos)

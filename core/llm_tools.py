@@ -57,6 +57,16 @@ def check_access(is_admin: bool, platform_name: str) -> str | None:
     return None
 
 
+def check_platform(platform_name: str) -> str | None:
+    """自主决策域两个工具的**唯一**前置校验（DESIGN §17.1）。
+
+    本域工具面向普通用户开放，**故意不做 is_admin 校验**——这是设计例外，
+    不是遗漏。防注入靠"工具不接受任何目标参数"（目标恒取 event 上下文），
+    注入的最大伤害是自伤或提议进队列，没有指向性伤害。
+    """
+    return None if platform_name == "aiocqhttp" else NOT_AIOCQHTTP_TEXT
+
+
 def wrap_untrusted(text: str) -> str:
     """截断 + 定界包裹 + 固定警示语（DESIGN §11 注入防护）。
 

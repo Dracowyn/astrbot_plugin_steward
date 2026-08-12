@@ -18,6 +18,7 @@ from core.llm_tools import (
     build_tos_status_text,
     build_unblock_confirm_text,
     check_access,
+    check_platform,
     normalize_decide_action,
     wrap_untrusted,
 )
@@ -45,6 +46,21 @@ def test_check_access_wrong_platform() -> None:
 def test_check_access_not_admin_takes_precedence_over_platform() -> None:
     # 非管理员 + 错误平台：先报权限问题（更根本的拒绝理由）
     assert check_access(False, "wecom") == NOT_ADMIN_TEXT
+
+
+# ---------------- check_platform（Plan 6：自主决策域两工具的唯一前置校验） ----------------
+
+
+def test_check_platform_ok() -> None:
+    assert check_platform("aiocqhttp") is None
+
+
+def test_check_platform_wrong_platform() -> None:
+    assert check_platform("telegram") == NOT_AIOCQHTTP_TEXT
+
+
+def test_check_platform_empty_rejected() -> None:
+    assert check_platform("") == NOT_AIOCQHTTP_TEXT
 
 
 # ---------------- wrap_untrusted ----------------

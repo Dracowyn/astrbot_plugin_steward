@@ -36,9 +36,22 @@ from .core.config import StewardConfig
 from .core.confirm import ConfirmBusyError, confirm_action
 from .core.events import NoticeEvent, parse_raw
 from .core.inspect import InspectService
+from .core.mute import (
+    PRIVATE_CHAT_TEXT,
+    MuteService,
+    build_system_injection,
+    format_mute_list,
+)
 from .core.notify import Notifier
+from .core.proposals import ProposalService
 from .core.risk import RiskService, should_consume
-from .core.roster import BatchResult, RosterError, RosterService, parse_id_list, parse_page
+from .core.roster import (
+    BatchResult,
+    RosterError,
+    RosterService,
+    parse_id_list,
+    parse_page,
+)
 from .core.store import Store
 from .core.tos import (
     STATUS_AGREED,
@@ -157,6 +170,18 @@ class Steward(Star):
         )
         self.risk.inspect_func = self.inspector.inspect_to_admin
         self._notice_handler = self._on_notice
+        # ---- Plan 6：自主决策域装配（DESIGN §17）----
+        self.mutes = MuteService(
+            self.store, self.cfg, self.notifier, self.blacklist.is_protected_user
+        )
+        self.proposals = ProposalService(
+            self.store, self.cfg, self.notifier, self.roster, self.tos,
+            self.blacklist.is_protected_group,
+        )
+        # 双向属性注入（避免构造环，同 approval.blacklist 既有模式）
+        self.mutes.proposals = self.proposals
+        self.proposals.mute = self.mutes
+        self.approval.proposal_executor = self.proposals
         self._run_startup_checks()
         self._spawn(self._scheduler_loop(), "scheduler")
         # ---- Plan 5：WebUI 路由装配 ----
@@ -169,6 +194,10 @@ class Steward(Star):
         逐项独立容错（M-terminate）：initialize 若在早期失败（如 store.open 抛错），
         self.tos/self.risk 等域服务可能尚未装配；任一清理项抛异常都不得跳过其余
         项，否则热重载会残留后台任务与未关闭的数据库连接。
+
+        Plan 6（self.mutes / self.proposals）**不需要**在这里新增清理项：两者均
+        无后台任务、无外部连接，全部状态落在 self.store（由下方统一 close）——
+        照猫画虎补一个无效的 close() 只会掩盖"这里本该做什么"的真实意图。
         """
         # ---- ToS 域清理（Plan 3，DESIGN §4.3）----
         if getattr(self, "tos", None) is not None:
@@ -762,30 +791,68 @@ class Steward(Star):
             return  # 自愈后仍非常规状态（行缺失/CAS 失败）→ 保守吞掉，等对账收敛
         logger.info("ToS 指令：group=%s user=%s → %s", group_id, sender, result)
 
-    # ---------------- LLM 请求兜底钩子（DESIGN §4.1 第 3 条 / §16.3） ----------------
+    # ---------------- LLM 请求统一门禁（DESIGN §4.1 第 3 条 / §16.3 / §17.3） ----------------
 
     @filter.on_llm_request()
-    async def tos_llm_gate(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        """框架内置"空 @ 唤醒"handler 优先级 ≈ maxsize，先于本插件拦截器执行，
-        裸 @Bot 仍会触发 LLM——此处按缓存复查，未同意条款的群直接阻断。
+    async def llm_request_gate(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """LLM 请求统一门禁：自主屏蔽拦截 → ToS 兜底 → 自卫准则注入。
 
-        req 未使用，两参签名由框架约定（FRAMEWORK-NOTES §3）。
+        DESIGN §17.3：屏蔽的执行点只有这里——不用消息管道拦截器 stop_event
+        （HIGH-1 教训：会连带吞掉其他插件的事件，签到/点歌等不应受屏蔽影响）。
+        本钩子天然覆盖 empty_mention_waiting 绕过路径（§16.3）。
+        屏蔽检查必须排在 ToS 检查之前（§17.3）；准则注入排在两项放行之后。
+        整体 try/except：异常一律放行并记 error（§14）。
         """
         try:
             if event.get_platform_name() != "aiocqhttp":
                 return
-            group_id = str(event.get_group_id() or "")
-            if not group_id or not self.cfg.tos.enabled or not self.tos.ready:
+            if await self._autonomy_mute_gate(event):
                 return
-            if event.is_admin():
+            if self._tos_llm_gate(event):
                 return
-            status = self.tos.get_cached(group_id, str(event.message_obj.self_id))
-            if status is None or status in (STATUS_AGREED, STATUS_EXEMPT):
-                return
-            event.stop_event()
-            logger.info("群 %s 未同意服务条款（%s），已阻断 LLM 请求", group_id, status)
+            self._inject_guidelines(req)
         except Exception:
-            logger.exception("on_llm_request ToS 兜底钩子异常，放行")
+            logger.exception("on_llm_request 门禁异常，放行")
+
+    async def _autonomy_mute_gate(self, event: AstrMessageEvent) -> bool:
+        """自主屏蔽拦截；返回 True 表示已阻断本次 LLM 请求。"""
+        if not self.cfg.autonomy.enabled or getattr(self, "mutes", None) is None:
+            return False
+        if event.is_admin():
+            return False  # 管理员不可被屏蔽（§17.5 防自锁的第二道防线）
+        inform = await self.mutes.check_blocked(str(event.get_sender_id()))
+        if inform is None:
+            return False
+        if inform:
+            # 首次命中发一次性告知；之后完全静默（§17.3）
+            await event.send(event.plain_result(inform))
+        event.stop_event()
+        return True
+
+    def _tos_llm_gate(self, event: AstrMessageEvent) -> bool:
+        """ToS 兜底（Plan 3 原 tos_llm_gate 逻辑，原样搬入）；True 表示已阻断。
+
+        框架内置"空 @ 唤醒"handler 优先级 ≈ maxsize，先于本插件拦截器执行，
+        裸 @Bot 仍会触发 LLM——此处按缓存复查，未同意条款的群直接阻断。
+        """
+        group_id = str(event.get_group_id() or "")
+        if not group_id or not self.cfg.tos.enabled or not self.tos.ready:
+            return False
+        if event.is_admin():
+            return False
+        status = self.tos.get_cached(group_id, str(event.message_obj.self_id))
+        if status is None or status in (STATUS_AGREED, STATUS_EXEMPT):
+            return False
+        event.stop_event()
+        logger.info("群 %s 未同意服务条款（%s），已阻断 LLM 请求", group_id, status)
+        return True
+
+    def _inject_guidelines(self, req: ProviderRequest) -> None:
+        """自卫准则注入（DESIGN §17.2）：总开关关闭时不注入。"""
+        if not self.cfg.autonomy.enabled or req is None:
+            return
+        injection = build_system_injection(self.cfg.autonomy.guidelines)
+        req.system_prompt = f"{req.system_prompt or ''}\n{injection}".strip()
 
     # ---------------- 启动自检（DESIGN §4.1 / §13 / §16） ----------------
 
@@ -869,6 +936,7 @@ class Steward(Star):
             ("tos", getattr(self, "tos", None)),
             ("approval", getattr(self, "approval", None)),
             ("risk", getattr(self, "risk", None)),
+            ("mutes", getattr(self, "mutes", None)),
         )
         return [(n, s) for n, s in candidates if s is not None and hasattr(s, "tick")]
 
@@ -898,6 +966,33 @@ class Steward(Star):
             return
         yield await self._text_reply(
             event, _format_tos_page(rows, page, self.cfg.output.page_size)
+        )
+
+    # ---------------- 自主屏蔽管理指令（DESIGN §17.5，ADMIN） ----------------
+
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("屏蔽列表")
+    async def cmd_list_mutes(self, event: AstrMessageEvent):
+        """屏蔽列表 [页码]：查看生效中的自主屏蔽。"""
+        page = parse_page(self._args_after(event, "屏蔽列表"))
+        rows = await self.mutes.list_active()
+        yield await self._text_reply(
+            event, format_mute_list(rows, int(time.time()), page, self.cfg.output.page_size)
+        )
+
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("解除屏蔽")
+    async def cmd_unmute(self, event: AstrMessageEvent):
+        """解除屏蔽 <QQ号>：撤销一条生效中的自主屏蔽（误判兜底）。"""
+        target = self._args_after(event, "解除屏蔽")
+        if not target.isdigit():
+            yield event.plain_result("用法：解除屏蔽 <QQ号>")
+            return
+        removed = await self.mutes.revoke(target, str(event.get_sender_id()), "command")
+        yield event.plain_result(
+            f"已解除对 {target} 的屏蔽。" if removed else f"{target} 当前没有生效中的屏蔽。"
         )
 
     # ---------------- 抽查指令（DESIGN §10 / §8.1：Bot 全局管理员） ----------------
@@ -1200,3 +1295,60 @@ class Steward(Star):
         # decide() 回执含 row.nickname/decided_by（申请人可控，仅 truncate 未定界）——
         # 回灌 LLM 前与 5 个查询类工具一致做截断+定界+警示（HIGH-6，DESIGN §11）。
         return llm_tools.wrap_untrusted(result)
+
+    # ---------------- LLM 工具：自主决策域（DESIGN §17.1） ----------------
+    #
+    # ⚠ 以下两个工具**故意不做 event.is_admin() 校验**，也不得改用 self._llm_guard
+    # （它含 is_admin）——这是 DESIGN §17.1 的设计例外：它们面向普通用户开放，
+    # 是 Bot 人格的有限自卫能力。安全性由"工具不接受任何目标参数"保证：目标恒
+    # 取 event 上下文，用户 A 无法诱导 Bot 屏蔽用户 B 或退出别的群，注入的最大
+    # 伤害是自伤（自己被屏蔽）或提议进待审队列（无直接伤害）。
+    # 部署要求：这两个工具必须在 Dashboard「组件」页保持 member 权限，误配 admin
+    # 会使自主能力整体失效（README 已知风险 a）。
+
+    @filter.llm_tool(name="steward_terminate_conversation")
+    async def steward_terminate_conversation(
+        self, event: AstrMessageEvent, tier: str = "", reason: str = ""
+    ) -> str:
+        """当对方连续辱骂、持续骚扰或刻意诱导你违规时，终止与**当前对话者**的对话：
+        在所有群聊和私聊中暂时不再回应他，到期自动恢复。作用对象由系统按当前对话
+        锁定，无法指定他人。
+
+        Args:
+            tier(string): 屏蔽时长档位，取配置中的档位标签（如 1h、24h、168h）或档位序号；留空按最短档处理。
+            reason(string): 触发该判断的简要理由，用于管理员审计。
+        """
+        if (denial := llm_tools.check_platform(event.get_platform_name())) is not None:
+            return denial
+        return await self.mutes.terminate(
+            str(event.get_sender_id()),
+            tier,
+            reason,
+            self_id=str(event.get_self_id()),
+            platform_id=self._platform_by_self.get(str(event.get_self_id()), "aiocqhttp"),
+            trigger_summary=llm_tools.wrap_untrusted(event.message_str or ""),
+        )
+
+    @filter.llm_tool(name="steward_propose_leave_group")
+    async def steward_propose_leave_group(self, event: AstrMessageEvent, reason: str = "") -> str:
+        """当**当前群**持续出现针对你的恶意行为、你认为不宜继续留在该群时，向管理员
+        提交一条退群提议（不会立即退群，需管理员批准）。作用对象恒为当前群，无法
+        指定其他群；私聊中不可用。
+
+        Args:
+            reason(string): 提议退群的简要理由，会展示给管理员。
+        """
+        if (denial := llm_tools.check_platform(event.get_platform_name())) is not None:
+            return denial
+        group_id = str(event.get_group_id() or "")
+        if not group_id:
+            return PRIVATE_CHAT_TEXT
+        self_id = str(event.get_self_id())
+        return await self.proposals.propose_leave_group(
+            group_id=group_id,
+            self_id=self_id,
+            platform_id=self._platform_by_self.get(self_id, "aiocqhttp"),
+            group_name=(await self._group_names(self_id)).get(group_id, ""),
+            reason=reason,
+            trigger_summary=llm_tools.wrap_untrusted(event.message_str or ""),
+        )
