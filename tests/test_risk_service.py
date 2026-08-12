@@ -289,3 +289,44 @@ async def test_quick_kick_uses_tos_joined_at(env_factory) -> None:
     await e.store.upsert_tos_reset("777", "20000", "qq_main", "测试群", "pending", None, now=now - 120)
     await e.svc.handle_notice(notice("group_decrease", sub_type="kick_me"), e.event)
     assert [c[3] for c in e.blacklist.group_calls] == ["abuse"]  # joined_at 取 tos_status（§9.1）
+
+
+# ---------------- group_ban：被禁言/解禁（§9.3 行 2） ----------------
+
+
+async def test_ban_over_limit_auto_leaves(env_factory) -> None:
+    e = await env_factory({"risk": {"max_ban_days": 1}})
+    await e.svc.handle_notice(notice("group_ban", duration=2 * 86400), e.event)
+    assert "set_group_leave" in e.client.actions()
+    assert len(await e.store.list_audit(action="ban_leave")) == 1
+    bans = [t for c, t in e.notifier.sent if c == "ban"]
+    assert len(bans) == 1
+    assert "已自动退群" in bans[0]
+
+
+async def test_ban_within_limit_only_notifies(env_factory) -> None:
+    e = await env_factory({"risk": {"max_ban_days": 1}})
+    await e.svc.handle_notice(notice("group_ban", duration=600), e.event)
+    assert "set_group_leave" not in e.client.actions()
+    assert [c for c, _ in e.notifier.sent] == ["ban"]
+
+
+async def test_ban_zero_limit_unlimited(env_factory) -> None:
+    e = await env_factory()  # 默认 max_ban_days=0：不限
+    await e.svc.handle_notice(notice("group_ban", duration=30 * 86400), e.event)
+    assert "set_group_leave" not in e.client.actions()
+
+
+async def test_lift_ban_notice_text(env_factory) -> None:
+    e = await env_factory()
+    await e.svc.handle_notice(notice("group_ban", duration=0), e.event)
+    bans = [t for c, t in e.notifier.sent if c == "ban"]
+    assert len(bans) == 1
+    assert "解除禁言" in bans[0]
+
+
+async def test_ban_leave_runs_even_with_notice_off(env_factory) -> None:
+    e = await env_factory({"risk": {"max_ban_days": 1}, "notice": {"on_ban": False}})
+    await e.svc.handle_notice(notice("group_ban", duration=2 * 86400), e.event)
+    assert "set_group_leave" in e.client.actions()  # 判定/动作恒执行（§9）
+    assert e.notifier.sent == []

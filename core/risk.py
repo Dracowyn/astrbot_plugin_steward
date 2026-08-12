@@ -161,6 +161,8 @@ class RiskService:
         try:
             if ev.notice_type == "group_admin" and str(ev.user_id) == self_id:
                 await self._on_admin_toggle(ev, self_id, now)
+            elif ev.notice_type == "group_ban" and str(ev.user_id) == self_id:
+                await self._on_ban(ev, self_id, now)
             elif ev.notice_type == "group_decrease" and ev.sub_type == "kick_me":
                 await self._on_kick_me(ev, self_id, now)
         except Exception:
@@ -374,3 +376,33 @@ class RiskService:
             return row.joined_at
         last_join = await self._store.last_group_event(group_id, self_id, "join")
         return last_join.created_at if last_join else None
+
+    # ---------------- group_ban：被禁言/解禁（§9.3 行 2） ----------------
+
+    async def _on_ban(self, ev: Any, self_id: str, now: int) -> None:
+        """超长禁言自动退群（恒执行）；通知受 on_ban 开关。duration=0 为解禁。"""
+        duration = int(ev.duration or 0)
+        max_days = self._cfg.risk.max_ban_days
+        group_name = await self._display_group_name(self_id, ev.group_id)  # 退群前先取名
+        left = False
+        if duration > 0 and max_days > 0 and duration > max_days * SECONDS_PER_DAY:
+            await self._call(self_id, "set_group_leave", group_id=int(ev.group_id))
+            await self._store.add_audit(
+                "ban_leave", f"group:{ev.group_id}",
+                f"禁言 {duration} 秒超过上限 {max_days} 天，自动退群", "system", "auto", now=now,
+            )
+            left = True
+        if not self._cfg.notice.on_ban:
+            return
+        if duration == 0:
+            duration_text = "解除禁言"
+        else:
+            duration_text = f"禁言 {duration} 秒" + ("，已自动退群" if left else "")
+        await self._notifier.send_admin(
+            texts.render(
+                self._cfg, "notice_ban",
+                group_name=group_name, group_id=ev.group_id,
+                operator_id=str(ev.operator_id or ""), duration_text=duration_text,
+            ),
+            category="ban",
+        )
