@@ -283,3 +283,20 @@ async def test_purge_expired(store: Store) -> None:
     assert await store.get_request(old_req) is None
     assert await store.get_request(keep_req) is not None
     assert len(await store.list_audit(page=1, page_size=10)) == 1
+
+
+# ---------------- Plan 2 扩展：count_user_rejections ----------------
+
+
+async def test_count_user_rejections(store: Store) -> None:
+    a = await store.insert_request(**_req_kwargs(user_id="u1", flag="f1"))
+    b = await store.insert_request(
+        **_req_kwargs(user_id="u1", flag="f2", kind="group_invite", group_id="g1")
+    )
+    c = await store.insert_request(**_req_kwargs(user_id="u2", flag="f3"))
+    await store.finalize_request(a, "rejected", "")
+    await store.finalize_request(b, "blocked", "")
+    await store.finalize_request(c, "rejected", "")
+    assert await store.count_user_rejections("u1") == 2  # rejected + blocked 都计入
+    assert await store.count_user_rejections("u2") == 1
+    assert await store.count_user_rejections("u9") == 0

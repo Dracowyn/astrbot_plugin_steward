@@ -542,6 +542,16 @@ class Store:
         await self.db.commit()
         return cursor.rowcount
 
+    async def count_user_rejections(self, user_id: str) -> int:
+        """Plan 2 扩展：统计某用户被拒/被拉黑的申请数（DESIGN §7.1 可选熔断）。"""
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS n FROM requests "
+            "WHERE user_id = ? AND status IN ('rejected', 'blocked')",
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row["n"]) if row else 0
+
     # ---------------- blacklist ----------------
 
     async def upsert_black(
