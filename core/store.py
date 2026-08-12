@@ -640,3 +640,85 @@ class Store:
         )
         row = await cursor.fetchone()
         return _group_event_row(row) if row else None
+
+    # ---------------- audit_log ----------------
+
+    async def add_audit(
+        self,
+        action: str,
+        target: str,
+        detail: str,
+        operator: str,
+        source: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """落审计日志。
+
+        detail 为 JSON 字符串；其中引用的攻击者可控文本必须由调用方先经
+        texts.truncate_untrusted 截断净化（audit detail 是注入文本的二次落地面）。
+        """
+        ts = _now_or(now)
+        await self.db.execute(
+            "INSERT INTO audit_log (action, target, detail, operator, source, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (action, target, detail, operator, source, ts),
+        )
+        await self.db.commit()
+
+    async def list_audit(
+        self,
+        page: int = 1,
+        page_size: int = 30,
+        action: str | None = None,
+        source: str | None = None,
+    ) -> list[AuditRow]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action is not None:
+            clauses.append("action = ?")
+            params.append(action)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        offset = max(page - 1, 0) * page_size
+        params.extend([page_size, offset])
+        cursor = await self.db.execute(
+            f"SELECT * FROM audit_log{where} ORDER BY id DESC LIMIT ? OFFSET ?", params
+        )
+        rows = await cursor.fetchall()
+        return [_audit_row(r) for r in rows]
+
+    # ---------------- 数据保留清理 ----------------
+
+    async def purge_expired(
+        self, retention_cfg: Any, *, now: int | None = None
+    ) -> dict[str, int]:
+        """按保留策略清理（DESIGN §5）：audit_log / 已决 requests / group_events。
+
+        retention_cfg 鸭子类型：audit_log_days / requests_days / group_events_days。
+        tos_status 与 blacklist 永久保留，不在此清理。
+        """
+        ts = _now_or(now)
+        day = 86400
+        result: dict[str, int] = {}
+        cursor = await self.db.execute(
+            "DELETE FROM audit_log WHERE created_at < ?",
+            (ts - int(retention_cfg.audit_log_days) * day,),
+        )
+        result["audit_log"] = cursor.rowcount
+        placeholders = ", ".join("?" for _ in FINAL_REQUEST_STATUSES)
+        cursor = await self.db.execute(
+            f"DELETE FROM requests WHERE status IN ({placeholders}) "
+            "AND COALESCE(decided_at, created_at) < ?",
+            [*FINAL_REQUEST_STATUSES, ts - int(retention_cfg.requests_days) * day],
+        )
+        result["requests"] = cursor.rowcount
+        cursor = await self.db.execute(
+            "DELETE FROM group_events WHERE created_at < ?",
+            (ts - int(retention_cfg.group_events_days) * day,),
+        )
+        result["group_events"] = cursor.rowcount
+        await self.db.commit()
+        return result

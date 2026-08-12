@@ -239,3 +239,47 @@ async def test_last_group_event(store: Store) -> None:
     assert last is not None
     assert last.operator_id == "inviter2"
     assert last.created_at == 200
+
+
+# ---------------- audit_log / purge ----------------
+
+
+async def test_add_and_list_audit_with_filters(store: Store) -> None:
+    await store.add_audit("block_group", "g1", "{}", "10001", "command", now=100)
+    await store.add_audit("approve", "req:1", "{}", "auto", "auto", now=200)
+    await store.add_audit("block_user", "u1", "{}", "webui:admin", "webui", now=300)
+    all_rows = await store.list_audit(page=1, page_size=10)
+    assert [r.action for r in all_rows] == ["block_user", "approve", "block_group"]  # 新 → 旧
+    only_webui = await store.list_audit(page=1, page_size=10, source="webui")
+    assert [r.source for r in only_webui] == ["webui"]
+    only_approve = await store.list_audit(page=1, page_size=10, action="approve")
+    assert [r.target for r in only_approve] == ["req:1"]
+    page2 = await store.list_audit(page=2, page_size=2)
+    assert [r.action for r in page2] == ["block_group"]
+
+
+async def test_purge_expired(store: Store) -> None:
+    class Retention:
+        audit_log_days = 90
+        requests_days = 30
+        group_events_days = 7
+
+    day = 86400
+    now = 1_000_000_000
+    await store.add_audit("old", "t", "", "op", "auto", now=now - 91 * day)
+    await store.add_audit("new", "t", "", "op", "auto", now=now - 89 * day)
+    await store.add_group_event("g1", "bot1", "join", "", now=now - 8 * day)
+    await store.add_group_event("g1", "bot1", "join", "", now=now - 6 * day)
+    old_req = await store.insert_request(
+        **_req_kwargs(expires_at=now, now=now - 31 * day)
+    )
+    await store.finalize_request(old_req, "rejected", "", now=now - 31 * day)
+    keep_req = await store.insert_request(
+        **_req_kwargs(user_id="u9", flag="f9", expires_at=now, now=now - 31 * day)
+    )
+    # keep_req 仍 pending → 不清理（只清已决行，DESIGN §5 数据保留）
+    result = await store.purge_expired(Retention(), now=now)
+    assert result == {"audit_log": 1, "requests": 1, "group_events": 1}
+    assert await store.get_request(old_req) is None
+    assert await store.get_request(keep_req) is not None
+    assert len(await store.list_audit(page=1, page_size=10)) == 1
