@@ -38,3 +38,7 @@ def test_gitignore_covers_db_artifacts() -> None:
 
 def test_main_py_compiles() -> None:
     py_compile.compile(str(ROOT / "main.py"), doraise=True)
+
+
+def test_webapi_compiles() -> None:
+    py_compile.compile(str(ROOT / "core" / "webapi.py"), doraise=True)
