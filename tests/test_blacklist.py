@@ -119,6 +119,39 @@ async def test_block_user_no_delete_by_default(store) -> None:
     assert roster.deleted == []  # on_block_user_delete_friend 默认关闭（DESIGN §8.2）
 
 
+async def test_block_group_refuses_manage_group(store) -> None:
+    # HIGH-5：审批群（manage_group）不可被拉黑（防自锁），与 block_user 对称
+    cfg = StewardConfig({"approval": {"manage_group": "999888"}})
+    roster = FakeRoster()
+    roster.groups_by_account = {
+        "111": [{"group_id": "999888", "group_name": "审批群", "member_count": 3}]
+    }
+    svc = _service(store, roster, cfg=cfg, accounts=FakeAccounts([("111", "aiocqhttp")]))
+    msg = await svc.block_group("999888", "test", "10001", "command")
+    assert "不能拉黑" in msg
+    assert await store.is_blacklisted("group", "999888") is False  # 未落库
+    assert roster.left == []  # 未连带退群
+    assert await store.list_audit(action="block_group") == []  # 未落审计
+
+
+async def test_is_protected_group_only_when_configured(store) -> None:
+    # manage_group 未配置：不保护任何群
+    assert _service(store, FakeRoster()).is_protected_group("999888") is False
+    cfg = StewardConfig({"approval": {"manage_group": "999888"}})
+    svc = _service(store, FakeRoster(), cfg=cfg)
+    assert svc.is_protected_group("999888") is True
+    assert svc.is_protected_group("111") is False  # 非审批群不受保护
+
+
+async def test_block_group_allows_non_manage_group_when_configured(store) -> None:
+    # manage_group 配置后，其他群仍可正常拉黑（保护面仅限审批群）
+    cfg = StewardConfig({"approval": {"manage_group": "999888"}})
+    svc = _service(store, FakeRoster(), cfg=cfg)
+    msg = await svc.block_group("555", "滥用", "10001", "command")
+    assert "已拉黑群 555" in msg
+    assert await store.is_blacklisted("group", "555") is True
+
+
 async def test_block_group_leaves_all_in_group_accounts(store) -> None:
     roster = FakeRoster()
     roster.groups_by_account = {

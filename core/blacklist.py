@@ -70,6 +70,16 @@ class BlacklistService:
         protected.update(str(a) for a in self._cfg.approval.approvers)
         return str(user_id) in protected
 
+    def is_protected_group(self, group_id: str) -> bool:
+        """审批群（manage_group）不允许拉黑（HIGH-5 防自锁）。
+
+        manage_group 是管理员通知的主通道；一旦被拉黑会连带退群，且重邀会被
+        黑名单拒绝形成闭环，摧毁通知链路。ToS 域对 manage_group 有强制 exempt，
+        黑名单域必须补上同一不变量。manage_group 未配置（空）时不保护任何群。
+        """
+        manage_group = str(self._cfg.approval.manage_group).strip()
+        return bool(manage_group) and str(group_id) == manage_group
+
     async def _list_account_ids(self) -> list[str]:
         if self._accounts is None:
             logger.warning("BlacklistService 未注入 AccountRegistry，跳过连带动作")
@@ -78,6 +88,8 @@ class BlacklistService:
 
     async def block_group(self, group_id: str, reason: str, operator: str, source: str) -> str:
         """拉黑群（幂等）→ 开关开启时对所有在群账号退群 → 落审计。"""
+        if self.is_protected_group(group_id):
+            return f"不能拉黑 {group_id}：该群是审批群 manage_group（防自锁）。"
         clean_reason = truncate_untrusted(reason, COMMENT_LIMIT)
         await self._store.upsert_black("group", group_id, clean_reason, operator, source)
         await self._store.add_audit(
