@@ -330,3 +330,127 @@ async def test_ban_leave_runs_even_with_notice_off(env_factory) -> None:
     await e.svc.handle_notice(notice("group_ban", duration=2 * 86400), e.event)
     assert "set_group_leave" in e.client.actions()  # 判定/动作恒执行（§9）
     assert e.notifier.sent == []
+
+
+# ---------------- group_increase：自己入群（§9.2 / §9.3 行 4） ----------------
+
+
+def _join_env_responses(client: FakeClient, member_count: int = 50, group_name: str = "新群") -> None:
+    client.responses["get_group_info"] = {
+        "group_id": 777, "group_name": group_name, "member_count": member_count,
+    }
+    client.responses["get_group_list"] = [{"group_id": 777}]
+    client.responses["get_group_member_list"] = [{"user_id": 111}, {"user_id": 222}]
+
+
+async def test_join_pass_flows_into_tos_and_notifies(env_factory) -> None:
+    e = await env_factory()
+    _join_env_responses(e.client)
+    await e.svc.handle_notice(notice("group_increase", operator_id="888"), e.event)
+    assert e.tos.joins == [("777", "20000", "qq_main", "新群", "888")]
+    assert [c for c, _ in e.notifier.sent] == ["join"]
+    assert await e.store.count_group_events("777", "20000", ["join"], 0) == 1
+    assert "set_group_leave" not in e.client.actions()
+
+
+async def test_join_blacklisted_group_leaves_even_for_admin_inviter(env_factory) -> None:
+    e = await env_factory()
+    _join_env_responses(e.client)
+    await e.store.upsert_black("group", "777", "test", "10001", "manual")
+    await e.svc.handle_notice(notice("group_increase", operator_id="10001"), e.event)  # 管理员邀请
+    assert "send_group_msg" in e.client.actions()  # risk_leave_blacklist 默认文案非空
+    assert "set_group_leave" in e.client.actions()
+    assert e.tos.joins == []  # 不进入 ToS 流程
+    assert await e.store.count_group_events("777", "20000", [RISK_LEAVE_EVENT], 0) == 1
+    assert len(await e.store.list_audit(action="risk_leave")) == 1
+    assert [c for c, _ in e.notifier.sent] == ["risk"]
+
+
+async def test_join_size_check_leaves(env_factory) -> None:
+    e = await env_factory({"risk": {"min_group_size": 100}})
+    _join_env_responses(e.client, member_count=50)
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    assert "set_group_leave" in e.client.actions()
+    assert e.tos.joins == []
+
+
+async def test_join_admin_inviter_skips_size_check(env_factory) -> None:
+    e = await env_factory({"risk": {"min_group_size": 100}})
+    _join_env_responses(e.client, member_count=50)
+    await e.svc.handle_notice(notice("group_increase", operator_id="10001"), e.event)  # Bot 管理员
+    assert "set_group_leave" not in e.client.actions()
+    assert len(e.tos.joins) == 1
+
+
+async def test_join_capacity_check(env_factory) -> None:
+    e = await env_factory({"risk": {"max_group_capacity": 1}})
+    _join_env_responses(e.client)  # get_group_list 长度 1 >= 上限 1
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    assert "set_group_leave" in e.client.actions()
+
+
+async def test_join_mutual_member_check(env_factory) -> None:
+    e = await env_factory({"risk": {"mutual_blacklist": ["6666"]}})
+    _join_env_responses(e.client)
+    e.client.responses["get_group_member_list"] = [{"user_id": 111}, {"user_id": 6666}]
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    assert "set_group_leave" in e.client.actions()
+
+
+async def test_join_mutual_skipped_for_huge_group(env_factory) -> None:
+    e = await env_factory({"risk": {"mutual_blacklist": ["6666"]}})
+    _join_env_responses(e.client, member_count=2001)  # §9.2：>2000 跳过全员拉取
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    assert "get_group_member_list" not in e.client.actions()
+    assert len(e.tos.joins) == 1  # 探测跳过 -> 该项放行
+
+
+async def test_join_fail_open_when_probes_fail(env_factory) -> None:
+    e = await env_factory(
+        {"risk": {"min_group_size": 100, "max_group_capacity": 1, "mutual_blacklist": ["6666"]}}
+    )
+    e.client.errors = {"get_group_info", "get_group_list", "get_group_member_list"}
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    # 全部探测失败 -> 各项检查跳过（fail-open），入群继续走 ToS（§9.2/§14）
+    assert len(e.tos.joins) == 1
+    assert "set_group_leave" not in e.client.actions()
+
+
+async def test_leave_loop_auto_blacklists(env_factory) -> None:
+    e = await env_factory({"risk": {"min_group_size": 100, "leave_loop_threshold": 2}})
+    _join_env_responses(e.client, member_count=50)
+    await e.svc.handle_notice(notice("group_increase"), e.event)  # 第 1 次风控退群
+    assert await e.store.is_blacklisted("group", "777") is False
+    await e.svc.handle_notice(notice("group_increase"), e.event)  # 第 2 次 -> 达阈值自动拉黑
+    assert await e.store.is_blacklisted("group", "777") is True
+    assert [c[3] for c in e.blacklist.group_calls] == ["abuse"]
+
+
+async def test_new_group_check_schedules_delayed_inspect(env_factory) -> None:
+    e = await env_factory({"inspect": {"new_group_check": True, "delay": 0}})
+    _join_env_responses(e.client)
+    calls: list[tuple[str, str, int]] = []
+
+    async def fake_inspect(self_id: str, group_id: str, count: int) -> None:
+        calls.append((self_id, group_id, count))
+
+    e.svc.inspect_func = fake_inspect
+    e.tos.cached[("777", "20000")] = "agreed"
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    await asyncio.sleep(0.05)  # 让 delay=0 的后台任务跑完
+    assert calls == [("20000", "777", e.cfg.inspect.default_count)]
+
+
+async def test_new_group_check_skips_pending_tos(env_factory) -> None:
+    e = await env_factory({"inspect": {"new_group_check": True, "delay": 0}})
+    _join_env_responses(e.client)
+    calls: list[tuple[str, str, int]] = []
+
+    async def fake_inspect(self_id: str, group_id: str, count: int) -> None:
+        calls.append((self_id, group_id, count))
+
+    e.svc.inspect_func = fake_inspect
+    e.tos.cached[("777", "20000")] = "pending"  # 条款未同意：不抽查（§10）
+    await e.svc.handle_notice(notice("group_increase"), e.event)
+    await asyncio.sleep(0.05)
+    assert calls == []
