@@ -95,5 +95,208 @@ def can_review(sender_id: str, approvers: Sequence[str | int], is_admin: bool) -
 
 
 class ApprovalService:
-    """占位：完整实现见 Cycle 5C（brief 5B 测试模块顶部提前 import 了该名字，
-    此处先占位保证可导入；Cycle 5C 将替换为完整实现）。"""
+    """审批执行服务：入队/通知/自动执行/人工裁决（DESIGN §7）。"""
+
+    def __init__(
+        self,
+        store: Store,
+        cfg: StewardConfig,
+        notifier: Notifier,
+        client_getter: ClientGetter,
+        *,
+        clock: Callable[[], float] = time.time,
+        welcome_delay: float = APPLICANT_WELCOME_DELAY_SECONDS,
+    ) -> None:
+        self._store = store
+        self._cfg = cfg
+        self._notifier = notifier
+        self._client_getter = client_getter
+        self._clock = clock
+        self._welcome_delay = welcome_delay
+        self._last_notified: dict[tuple[str, str, str, str], float] = {}
+        self._tasks: set[asyncio.Task] = set()
+        # BlacklistService，由 main.__init__ 注入（避免构造环）；
+        # 未注入时 decide(block)/熔断记 error 并跳过连带拉黑。
+        self.blacklist: Any = None
+
+    async def close(self) -> None:
+        """取消挂起的延迟任务（terminate 生命周期，DESIGN §4.3）。"""
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    # ---------------- 入队与自动执行 ----------------
+
+    async def handle_request(
+        self,
+        parsed: FriendRequestEvent | GroupInviteEvent,
+        self_id: str,
+        platform_id: str,
+    ) -> None:
+        """处理原始申请事件：auto_decide → 自动执行 或 入队+通知（§7.1）。"""
+        kind = KIND_FRIEND if isinstance(parsed, FriendRequestEvent) else KIND_GROUP_INVITE
+        group_id = parsed.group_id if isinstance(parsed, GroupInviteEvent) else None
+        is_black_user = await self._store.is_blacklisted("user", parsed.user_id)
+        is_black_group = bool(group_id) and await self._store.is_blacklisted(
+            "group", group_id or ""
+        )
+        group_count = await self._count_groups(self_id) if kind == KIND_GROUP_INVITE else 0
+        decision = auto_decide(
+            kind, parsed.user_id, group_id, is_black_user, is_black_group, group_count, self._cfg
+        )
+        nickname, group_name = await self._enrich(parsed, self_id)
+        now = int(self._clock())
+        request_id = await self._store.insert_request(
+            kind=kind,
+            flag=parsed.flag,
+            user_id=parsed.user_id,
+            nickname=nickname,
+            group_id=group_id,
+            group_name=group_name,
+            comment=texts.truncate_untrusted(
+                getattr(parsed, "comment", ""), texts.COMMENT_LIMIT
+            ),
+            self_id=self_id,
+            platform_id=platform_id,
+            expires_at=now + self._cfg.approval.flag_ttl_hours * 3600,
+            now=now,
+        )
+        row = await self._store.get_request(request_id)
+        if row is None:  # 理论不可达，防御
+            return
+        if decision.action == "queue":
+            await self._notify_pending(row)
+            return
+        await self._execute_auto(row, decision)
+
+    async def _count_groups(self, self_id: str) -> int:
+        """容量风控探测；失败按 0 计（探测类失败跳过该项，DESIGN §9.2/§14）。"""
+        client = self._client_getter(self_id)
+        if client is None:
+            return 0
+        try:
+            groups = await client.call_action("get_group_list", self_id=int(self_id))
+            return len(groups or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_group_list 失败，容量风控跳过：self_id=%s err=%s", self_id, exc)
+            return 0
+
+    async def _enrich(
+        self, parsed: FriendRequestEvent | GroupInviteEvent, self_id: str
+    ) -> tuple[str, str]:
+        """拉取昵称/群名（逐项容错，失败留空）；返回值已截断净化。"""
+        client = self._client_getter(self_id)
+        nickname = ""
+        group_name = ""
+        if client is not None:
+            try:
+                info = await client.call_action(
+                    "get_stranger_info", user_id=int(parsed.user_id), self_id=int(self_id)
+                )
+                nickname = str((info or {}).get("nickname", ""))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("get_stranger_info 失败：%s", exc)
+            if isinstance(parsed, GroupInviteEvent):
+                try:
+                    info = await client.call_action(
+                        "get_group_info", group_id=int(parsed.group_id), self_id=int(self_id)
+                    )
+                    group_name = str((info or {}).get("group_name", ""))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("get_group_info 失败：%s", exc)
+        return (
+            texts.truncate_untrusted(nickname, texts.NICKNAME_LIMIT),
+            texts.truncate_untrusted(group_name, texts.GROUP_NAME_LIMIT),
+        )
+
+    async def _notify_pending(self, row: RequestRow) -> None:
+        """待审通知：模板 approval_notice；同源冷却内不重复通知（§7.1 去重）。"""
+        key = (row.kind, row.user_id, row.group_id or "", row.self_id)
+        now = self._clock()
+        cooldown = self._cfg.approval.renotify_cooldown_minutes * 60
+        last = self._last_notified.get(key)
+        if last is not None and now - last < cooldown:
+            logger.info("待审通知冷却中，跳过：%s", key)
+            return
+        self._last_notified[key] = now
+        text = texts.render(
+            self._cfg,
+            "approval_notice",
+            request_id=row.id,
+            kind_text=KIND_TEXTS[row.kind],
+            nickname=row.nickname or "未知",
+            user_id=row.user_id,
+            group_name=row.group_name or "-",
+            group_id=row.group_id or "-",
+            comment=row.comment or "-",
+            expire_hours=self._cfg.approval.flag_ttl_hours,
+        )
+        await self._notifier.send_admin(text, category="approval")
+
+    async def _execute_auto(self, row: RequestRow, decision: AutoDecision) -> None:
+        """自动同意/拒绝：CAS 认领 → 调 API → 落终态与审计（decided_by='auto'）。"""
+        claimed = await self._store.cas_claim_request(row.id, "auto", now=int(self._clock()))
+        if claimed is None:
+            return
+        approve = decision.action == "approve"
+        error = await self._call_set_request(claimed, approve, decision.reason)
+        status = ("approved" if approve else "rejected") if error is None else "failed"
+        reason = decision.reason if error is None else f"{decision.reason}；执行失败：{error}"
+        await self._store.finalize_request(row.id, status, reason, now=int(self._clock()))
+        await self._store.add_audit(
+            f"approval_auto_{decision.action}",
+            self._request_target(claimed),
+            json.dumps({"reason": decision.reason}, ensure_ascii=False),
+            "auto",
+            "auto",
+        )
+        if status == "rejected":
+            await self._maybe_auto_block(claimed.user_id)
+
+    async def _call_set_request(self, row: RequestRow, approve: bool, reason: str) -> str | None:
+        """用行内 self_id 调 set_*_request（§7.2）；成功返回 None，失败返回原因。"""
+        client = self._client_getter(row.self_id)
+        if client is None:
+            return f"账号 {row.self_id} 不在线"
+        try:
+            if row.kind == KIND_FRIEND:
+                await client.call_action(
+                    "set_friend_add_request",
+                    flag=row.flag,
+                    approve=approve,
+                    self_id=int(row.self_id),
+                )
+            else:
+                await client.call_action(
+                    "set_group_add_request",
+                    flag=row.flag,
+                    sub_type="invite",
+                    approve=approve,
+                    reason="" if approve else reason,
+                    self_id=int(row.self_id),
+                )
+            return None
+        except Exception as exc:  # noqa: BLE001 - 平台调用统一容错（DESIGN §14）
+            logger.error("set_*_request 失败：request_id=%s err=%s", row.id, exc)
+            return str(exc)
+
+    def _request_target(self, row: RequestRow) -> str:
+        if row.kind == KIND_FRIEND:
+            return f"user:{row.user_id}"
+        return f"group:{row.group_id}(inviter:{row.user_id})"
+
+    async def _maybe_auto_block(self, user_id: str) -> None:
+        """§7.1 可选熔断：累计被拒达到阈值自动拉黑（默认 0=关闭）。"""
+        threshold = self._cfg.approval.auto_block_after_rejects
+        if threshold <= 0:
+            return
+        if self.blacklist is None:
+            logger.error("ApprovalService.blacklist 未注入，熔断跳过：user=%s", user_id)
+            return
+        count = await self._store.count_user_rejections(user_id)
+        if count >= threshold:
+            await self.blacklist.block_user(
+                user_id, f"累计被拒 {count} 次，自动拉黑", "auto", "approval"
+            )
