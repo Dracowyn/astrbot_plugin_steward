@@ -39,11 +39,16 @@ class FakeClient:
         self.calls: list[tuple[str, dict]] = []
         self.responses: dict[str, object] = {}
         self.errors: set[str] = set()
+        # True 模拟真实协议端：刚入的群还不在本地缓存里，
+        # 只有带 no_cache=True 的强刷调用才查得到群信息（core/onebot.py 的动机）。
+        self.no_cache_only = False
 
     async def call_action(self, action: str, **params: object):
         self.calls.append((action, params))
         if action in self.errors:
             raise RuntimeError(f"{action} failed")
+        if self.no_cache_only and action == "get_group_info" and not params.get("no_cache"):
+            return {"group_id": params.get("group_id")}
         return self.responses.get(action)
 
     def actions(self) -> list[str]:
@@ -468,3 +473,38 @@ async def test_new_group_check_skips_pending_tos(env_factory) -> None:
     await e.svc.handle_notice(notice("group_increase"), e.event)
     await asyncio.sleep(0.05)
     assert calls == []
+
+
+# ---------------- 群名解析（入群瞬间协议端缓存还没刷新） ----------------
+
+
+async def test_join_notice_resolves_group_name_with_no_cache(env_factory) -> None:
+    e = await env_factory()
+    e.client.no_cache_only = True  # 不带 no_cache 时协议端查不到刚入的群
+    _join_env_responses(e.client, group_name="摸鱼群")
+
+    await e.svc.handle_notice(notice("group_increase", operator_id="888"), e.event)
+
+    assert e.tos.joins == [("777", "20000", "qq_main", "摸鱼群", "888")]
+    assert "摸鱼群" in e.notifier.sent[0][1]  # 通知里是群名而不是一串群号
+
+
+async def test_join_group_name_falls_back_to_tos_snapshot(env_factory) -> None:
+    """协议端两种调用都查不到群名时，用 tos_status 里的历史快照兜底。"""
+    e = await env_factory()
+    await e.store.upsert_tos_reset("777", "20000", "qq_main", "老群名", "left", None, now=1000)
+    e.client.errors = {"get_group_info"}
+
+    await e.svc.handle_notice(notice("group_increase", operator_id="888"), e.event)
+
+    assert "老群名" in e.notifier.sent[0][1]
+
+
+async def test_display_group_name_uses_no_cache(env_factory) -> None:
+    e = await env_factory()
+    e.client.no_cache_only = True
+    e.client.responses["get_group_info"] = {"group_id": 777, "group_name": "摸鱼群"}
+
+    await e.svc.handle_notice(notice("group_admin", sub_type="set"), e.event)
+
+    assert "摸鱼群" in e.notifier.sent[0][1]

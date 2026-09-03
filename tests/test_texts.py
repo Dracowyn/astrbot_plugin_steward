@@ -25,7 +25,7 @@ REPLY_KEYS = {"notice_admin_set_reply", "notice_admin_unset_reply"}
 
 
 def test_default_texts_cover_all_keys() -> None:
-    assert len(DEFAULT_TEXTS) == 26
+    assert len(DEFAULT_TEXTS) == 27
     for key, value in DEFAULT_TEXTS.items():
         if key in REPLY_KEYS:
             assert value == "", key  # §9.3：reply 文案默认留空不发

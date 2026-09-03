@@ -88,17 +88,29 @@ class FakeClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.stranger_names: dict[int, str] = {}
+        self.stranger_levels: dict[int, int] = {}
         self.group_names: dict[int, str] = {}
         self.group_list: list[dict] = []
         self.fail_actions: set[str] = set()
+        # True 模拟真实协议端：未加入的群 / 陌生人不在本地缓存里，
+        # 只有带 no_cache=True 的强刷调用才查得到（core/onebot.py 的动机）。
+        self.no_cache_only = False
 
     async def call_action(self, action: str, **params):
         self.calls.append((action, params))
         if action in self.fail_actions:
             raise RuntimeError(f"{action} failed")
+        cached_miss = self.no_cache_only and not params.get("no_cache")
         if action == "get_stranger_info":
-            return {"nickname": self.stranger_names.get(params["user_id"], "")}
+            if cached_miss:
+                return {"user_id": params["user_id"]}
+            return {
+                "nickname": self.stranger_names.get(params["user_id"], ""),
+                "level": self.stranger_levels.get(params["user_id"], 0),
+            }
         if action == "get_group_info":
+            if cached_miss:
+                return {"group_id": params["group_id"]}
             return {"group_name": self.group_names.get(params["group_id"], "")}
         if action == "get_group_list":
             return self.group_list
@@ -225,9 +237,14 @@ async def test_handle_request_auto_approve_calls_api(store) -> None:
     assert "set_friend_add_request" in [a for a, _ in client.calls]
     row = (await store.list_requests(status="approved"))[0]
     assert row.decided_by == "auto"  # §7.1 自动决策同样落 requests
-    assert notifier.sent == []  # 自动通过不发待审通知
     logs = await store.list_audit(action="approval_auto_approve")
     assert len(logs) == 1 and logs[0].source == "auto"
+    # 自动处理同样通知管理员（不是待审通知，而是自动处理结果通知）
+    assert len(notifier.sent) == 1
+    category, text, _ = notifier.sent[0]
+    assert category == "approval"
+    assert "已自动同意" in text and "30003" in text
+    assert "待审" not in text
 
 
 async def test_handle_request_blacklist_reject(store) -> None:
@@ -595,3 +612,296 @@ async def test_list_pending_text_renders_proposals(store) -> None:
     text = await svc.list_pending_text()
 
     assert "退群提议" in text
+
+
+# ---------------- QQ 等级门槛（§7.1 第 4 级） ----------------
+
+
+def _level_cfg(min_level: int, action: str = "queue", **approval) -> StewardConfig:
+    return StewardConfig(
+        {"approval": {"friend_min_level": min_level, "friend_low_level_action": action, **approval}}
+    )
+
+
+def test_auto_decide_level_gate_disabled_by_default() -> None:
+    cfg = StewardConfig({"approval": {"auto_agree_friend": True}})
+    assert auto_decide("friend", "u1", None, False, False, 0, cfg, qq_level=1).action == "approve"
+
+
+def test_auto_decide_level_below_threshold_queues() -> None:
+    cfg = _level_cfg(10, auto_agree_friend=True)
+    decision = auto_decide("friend", "u1", None, False, False, 0, cfg, qq_level=3)
+    assert decision.action == "queue"  # 门槛压过全局同意
+    assert "3" in decision.reason and "10" in decision.reason
+
+
+def test_auto_decide_level_below_threshold_rejects_when_configured() -> None:
+    cfg = _level_cfg(10, action="reject", auto_agree_friend=True)
+    decision = auto_decide("friend", "u1", None, False, False, 0, cfg, qq_level=3)
+    assert decision.action == "reject" and "低于门槛" in decision.reason
+
+
+def test_auto_decide_level_at_or_above_threshold_passes() -> None:
+    cfg = _level_cfg(10, auto_agree_friend=True)
+    assert auto_decide("friend", "u1", None, False, False, 0, cfg, qq_level=10).action == "approve"
+    assert auto_decide("friend", "u1", None, False, False, 0, cfg, qq_level=99).action == "approve"
+
+
+def test_auto_decide_unknown_level_queues_instead_of_auto_agreeing() -> None:
+    """协议端不上报等级时既不放行也不误杀：转人工审核。"""
+    cfg = _level_cfg(10, action="reject", auto_agree_friend=True)
+    decision = auto_decide("friend", "u1", None, False, False, 0, cfg, qq_level=None)
+    assert decision.action == "queue" and "探测不到" in decision.reason
+
+
+def test_auto_decide_level_gate_does_not_apply_to_group_invite() -> None:
+    cfg = _level_cfg(50, action="reject", auto_agree_group=True)
+    decision = auto_decide("group_invite", "u1", "g1", False, False, 0, cfg, qq_level=1)
+    assert decision.action == "approve"
+
+
+def test_auto_decide_higher_priorities_beat_level_gate() -> None:
+    reject_all = _level_cfg(10, auto_reject_friend=True)
+    assert auto_decide("friend", "u1", None, False, False, 0, reject_all, qq_level=99).reason == (
+        "配置了全局拒绝"
+    )
+    black = _level_cfg(10)
+    assert "黑名单" in auto_decide("friend", "u1", None, True, False, 0, black, qq_level=99).reason
+
+
+async def test_handle_request_low_level_auto_rejects(store) -> None:
+    cfg = _level_cfg(20, action="reject", auto_agree_friend=True)
+    client = FakeClient()
+    client.stranger_levels[30003] = 5
+    svc, notifier = _make_service(store, client, cfg=cfg)
+
+    await svc.handle_request(
+        FriendRequestEvent(user_id="30003", comment="", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    params = dict(client.calls)
+    assert params["set_friend_add_request"]["approve"] is False
+    row = (await store.list_requests(status="rejected"))[0]
+    assert row.decided_by == "auto"
+    assert any("QQ 等级：5" in text for _, text, _ in notifier.sent)
+
+
+async def test_handle_request_low_level_queues_for_review(store) -> None:
+    cfg = _level_cfg(20, auto_agree_friend=True)
+    client = FakeClient()
+    client.stranger_levels[30003] = 5
+    svc, notifier = _make_service(store, client, cfg=cfg)
+
+    await svc.handle_request(
+        FriendRequestEvent(user_id="30003", comment="", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert "set_friend_add_request" not in dict(client.calls)  # 既不同意也不拒绝
+    assert len(await store.list_requests(status="pending")) == 1
+    assert any("待审" in text and "QQ 等级：5" in text for _, text, _ in notifier.sent)
+
+
+async def test_pending_notice_shows_unknown_level(store) -> None:
+    client = FakeClient()  # 不设 stranger_levels → 协议端上报 0，按未知处理
+    svc, notifier = _make_service(store, client)
+
+    await _queue_friend(svc, store)
+
+    assert "QQ 等级：未知" in notifier.sent[0][1]
+
+
+async def test_pending_list_shows_level(store) -> None:
+    client = FakeClient()
+    client.stranger_levels[30003] = 42
+    svc, _ = _make_service(store, client)
+    await _queue_friend(svc, store)
+
+    assert "Lv.42" in await svc.list_pending_text()
+
+
+# ---------------- 自动处理结果通知 ----------------
+
+
+async def test_auto_reject_notifies_admin(store) -> None:
+    cfg = StewardConfig({"approval": {"auto_reject_friend": True}})
+    client = FakeClient()
+    client.stranger_names[30003] = "小明"
+    svc, notifier = _make_service(store, client, cfg=cfg)
+
+    await svc.handle_request(
+        FriendRequestEvent(user_id="30003", comment="求通过", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert len(notifier.sent) == 1
+    category, text, escalate = notifier.sent[0]
+    assert category == "approval"
+    assert escalate is True  # 没配审批群时也要能兜底到 Bot 管理员
+    assert "已自动拒绝" in text and "小明" in text and "配置了全局拒绝" in text
+    assert "fg-1" not in text  # flag 不进任何消息（DESIGN §5）
+
+
+async def test_auto_decision_notice_reports_execution_failure(store) -> None:
+    cfg = StewardConfig({"approval": {"auto_agree_friend": True}})
+    client = FakeClient()
+    client.fail_actions.add("set_friend_add_request")
+    svc, notifier = _make_service(store, client, cfg=cfg)
+
+    await svc.handle_request(
+        FriendRequestEvent(user_id="30003", comment="", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert len(await store.list_requests(status="failed")) == 1
+    text = notifier.sent[0][1]
+    assert "自动同意失败" in text and "已自动同意" not in text
+
+
+async def test_auto_decision_notice_can_be_disabled(store) -> None:
+    cfg = StewardConfig(
+        {"approval": {"auto_agree_friend": True, "notify_auto_decision": False}}
+    )
+    svc, notifier = _make_service(store, FakeClient(), cfg=cfg)
+
+    await svc.handle_request(
+        FriendRequestEvent(user_id="30003", comment="", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert notifier.sent == []
+    assert len(await store.list_requests(status="approved")) == 1  # 只静默通知，动作照做
+
+
+async def test_auto_decision_notice_carries_group_name(store) -> None:
+    cfg = StewardConfig({"approval": {"auto_agree_group": True}})
+    client = FakeClient()
+    client.no_cache_only = True
+    client.group_names[555] = "摸鱼群"
+    svc, notifier = _make_service(store, client, cfg=cfg)
+
+    await svc.handle_request(
+        GroupInviteEvent(user_id="30003", group_id="555", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert "摸鱼群" in notifier.sent[0][1]
+
+
+# ---------------- 群名解析（未加入的群不在协议端缓存里） ----------------
+
+
+async def test_group_invite_notice_resolves_name_via_no_cache(store) -> None:
+    client = FakeClient()
+    client.no_cache_only = True  # 只有强刷才查得到——不带 no_cache 时群名恒为空
+    client.group_names[555] = "摸鱼群"
+    svc, notifier = _make_service(store, client)
+
+    await svc.handle_request(
+        GroupInviteEvent(user_id="30003", group_id="555", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert "摸鱼群" in notifier.sent[0][1]
+    assert (await store.list_requests(status="pending"))[0].group_name == "摸鱼群"
+
+
+async def test_group_invite_name_falls_back_to_tos_snapshot(store) -> None:
+    """协议端彻底查不到时，用 Bot 上次待在该群时留下的群名快照兜底。"""
+    await store.upsert_tos_reset("555", "111", "aiocqhttp", "老群名", "left", None, now=1000)
+    client = FakeClient()
+    client.fail_actions.add("get_group_info")
+    svc, notifier = _make_service(store, client)
+
+    await svc.handle_request(
+        GroupInviteEvent(user_id="30003", group_id="555", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    assert "老群名" in notifier.sent[0][1]
+
+
+async def test_group_invite_notice_marks_unknown_group_name(store) -> None:
+    client = FakeClient()
+    client.fail_actions.add("get_group_info")
+    svc, notifier = _make_service(store, client)
+
+    await svc.handle_request(
+        GroupInviteEvent(user_id="30003", group_id="555", flag="fg-1"), "111", "aiocqhttp"
+    )
+
+    text = notifier.sent[0][1]
+    assert "未知群名（555）" in text  # 不是含义不明的 "-"
+
+
+async def test_friend_notice_keeps_dash_for_group_fields(store) -> None:
+    svc, notifier = _make_service(store, FakeClient())
+
+    await _queue_friend(svc, store)
+
+    assert "群：-（-）" in notifier.sent[0][1]  # 好友申请与群无关，仍用 "-"
+
+
+async def test_decide_result_text_includes_group_name(store) -> None:
+    client = FakeClient()
+    client.group_names[555] = "摸鱼群"
+    svc, _ = _make_service(store, client)
+    await svc.handle_request(
+        GroupInviteEvent(user_id="30003", group_id="555", flag="fg-1"), "111", "aiocqhttp"
+    )
+    rid = (await store.list_requests(status="pending"))[0].id
+
+    result = await svc.decide(rid, "approve", "10001", "command")
+
+    assert "摸鱼群（555）" in result
+
+
+async def test_auto_decision_notice_respects_source_cooldown(store) -> None:
+    cfg = StewardConfig({"approval": {"auto_reject_friend": True}})
+    now = {"t": 1000.0}
+    svc, notifier = _make_service(store, FakeClient(), cfg=cfg, clock=lambda: now["t"])
+
+    for flag in ("fg-1", "fg-2"):
+        await svc.handle_request(
+            FriendRequestEvent(user_id="30003", comment="", flag=flag), "111", "aiocqhttp"
+        )
+        now["t"] += 60  # 仍在默认 30 分钟冷却内
+
+    assert len(notifier.sent) == 1  # 反复申请不刷屏（与待审通知共用同源闸门）
+    assert len(await store.list_requests(status="rejected")) == 2  # 动作照做
+
+
+async def test_auto_decision_failure_always_notifies(store) -> None:
+    """失败要人介入，重试失败不能被冷却压掉。"""
+    cfg = StewardConfig({"approval": {"auto_agree_friend": True}})
+    client = FakeClient()
+    client.fail_actions.add("set_friend_add_request")
+    now = {"t": 1000.0}
+    svc, notifier = _make_service(store, client, cfg=cfg, clock=lambda: now["t"])
+
+    for flag in ("fg-1", "fg-2"):
+        await svc.handle_request(
+            FriendRequestEvent(user_id="30003", comment="", flag=flag), "111", "aiocqhttp"
+        )
+        now["t"] += 60
+
+    assert len(notifier.sent) == 2
+    assert all("自动同意失败" in text for _, text, _ in notifier.sent)
+
+
+async def test_corrupt_payload_degrades_level_to_unknown(store) -> None:
+    """payload 被写坏时只影响等级展示，不能让待审清单整体抛异常。"""
+    rid = await store.insert_request(
+        kind="friend", flag="fg-1", user_id="30003", nickname="小明", group_id=None,
+        group_name="", comment="", self_id="111", platform_id="aiocqhttp",
+        expires_at=2_000_000_000, payload="{坏掉的 JSON",
+    )
+    svc, _ = _make_service(store, FakeClient())
+
+    text = await svc.list_pending_text()
+
+    assert f"#{rid}" in text and "Lv.未知" in text
+
+
+async def test_leave_proposal_receipt_names_the_group(store) -> None:
+    """退群提议的裁决回执要带群名——只给群号，管理员分不清批的是哪个群。"""
+    svc, _ = _make_service(store, FakeClient())
+    rid = await _queue_proposal(store, kind=KIND_LEAVE_GROUP, group_id="100")
+    svc.proposal_executor = FakeExecutor(result=None)
+
+    result = await svc.decide(rid, "approve", "10001", "command")
+
+    assert "测试群（100）" in result

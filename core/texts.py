@@ -18,7 +18,7 @@ NICKNAME_LIMIT = 200
 GROUP_NAME_LIMIT = 200
 COMMENT_LIMIT = 500
 
-# 26 个模板 key 与 _conf_schema.json texts 组一一对应（有一致性测试守卫）。
+# 27 个模板 key 与 _conf_schema.json texts 组一一对应（有一致性测试守卫）。
 # notice_admin_set_reply / notice_admin_unset_reply 内置默认为空：
 # §9.3 "群内回应 reply 文案留空不发"，配置非空才启用群内回应。
 DEFAULT_TEXTS: dict[str, str] = {
@@ -47,12 +47,21 @@ DEFAULT_TEXTS: dict[str, str] = {
     "approval_notice": (
         "【待审 #{request_id}】{kind_text}\n"
         "昵称：{nickname}（{user_id}）\n"
+        "QQ 等级：{level_text}\n"
         "群：{group_name}（{group_id}）\n"
         "验证信息：{comment}\n"
         "回复「审批 同意/拒绝/拉黑 {request_id}」处理，{expire_hours} 小时后失效。"
     ),
     "approval_waiting": "当前共有 {count} 条待审申请，发送「待审」查看详情。",
     "approval_result": "【审批 #{request_id}】已{action_text}，操作人：{operator}。{reason}",
+    "approval_auto_result": (
+        "【自动处理 #{request_id}】{kind_text}{status_text}\n"
+        "昵称：{nickname}（{user_id}）\n"
+        "QQ 等级：{level_text}\n"
+        "群：{group_name}（{group_id}）\n"
+        "验证信息：{comment}\n"
+        "原因：{reason}"
+    ),
     # ---- 群事件通知 ----
     "notice_admin_set": "机器人在群 {group_name}（{group_id}）被设为管理员。",
     "notice_admin_set_reply": "",

@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from . import texts
+from . import onebot, texts
 from .config import StewardConfig
 from .events import FriendRequestEvent, GroupInviteEvent
 from .notify import Notifier
@@ -47,6 +47,8 @@ DECIDE_WORDS: dict[str, str] = {"同意": "approve", "拒绝": "reject", "拉黑
 APPLICANT_WELCOME_TEXT = "你的好友申请已通过，现在可以直接和我对话啦。"
 APPLICANT_WELCOME_DELAY_SECONDS = 5.0
 
+UNKNOWN_LEVEL_TEXT = "未知"
+
 
 @dataclass(frozen=True)
 class AutoDecision:
@@ -54,6 +56,61 @@ class AutoDecision:
 
     action: str
     reason: str
+
+
+@dataclass(frozen=True)
+class RequestFacts:
+    """申请事件的探测事实：昵称 / 群名 / 申请人 QQ 等级（None=探测不到）。"""
+
+    nickname: str = ""
+    group_name: str = ""
+    qq_level: int | None = None
+
+
+def _target_text(row: RequestRow) -> str:
+    """裁决回执里"这条申请针对谁"的人可读描述：群一律带上群名，不只给群号。"""
+    if row.kind in (KIND_FRIEND, KIND_MUTE_USER):
+        return row.nickname or row.user_id
+    group_id = row.group_id or "-"
+    return f"{row.group_name}（{group_id}）" if row.group_name else group_id
+
+
+def _level_payload(qq_level: int | None) -> str:
+    """把探测到的 QQ 等级落进 requests.payload（提议域同款 JSON 列，无需迁移）。"""
+    return "" if qq_level is None else json.dumps({"qq_level": qq_level}, ensure_ascii=False)
+
+
+def _level_text(row: RequestRow) -> str:
+    """从行内 payload 还原 QQ 等级的展示文案；缺失/非法一律"未知"。"""
+    try:
+        data = json.loads(row.payload or "{}")
+    except ValueError:
+        logger.warning("申请 #%s 的 payload 非法 JSON，等级按未知处理", row.id)
+        return UNKNOWN_LEVEL_TEXT
+    level = data.get("qq_level") if isinstance(data, dict) else None
+    if isinstance(level, bool) or not isinstance(level, int) or level <= 0:
+        return UNKNOWN_LEVEL_TEXT
+    return str(level)
+
+
+def _decide_by_level(qq_level: int | None, cfg: StewardConfig) -> AutoDecision | None:
+    """好友申请 QQ 等级门槛（§7.1 第 4 级）；不适用返回 None 交给后续优先级。
+
+    等级探测不到（协议端不上报 / 调用失败）时**不自动放行**：管理员既然配了
+    门槛，就不能因为查不到等级而把人直接放进来，故转人工审核；反过来也不
+    直接拒绝——那会在不上报等级的协议端上误伤全部申请人。
+    """
+    threshold = cfg.approval.friend_min_level
+    if threshold <= 0:
+        return None
+    if qq_level is None:
+        return AutoDecision("queue", f"QQ 等级探测不到，无法核对 {threshold} 级门槛，转人工审核")
+    if qq_level >= threshold:
+        return None
+    detail = f"QQ 等级 {qq_level} 低于门槛 {threshold}"
+    if cfg.approval.friend_low_level_action == "reject":
+        return AutoDecision("reject", detail)
+    return AutoDecision("queue", f"{detail}，转人工审核")
 
 
 def auto_decide(
@@ -64,8 +121,10 @@ def auto_decide(
     is_black_group: bool,
     group_count: int,
     cfg: StewardConfig,
+    *,
+    qq_level: int | None = None,
 ) -> AutoDecision:
-    """DESIGN §7.1 五级优先级（含群邀请前置容量风控）。纯函数。"""
+    """DESIGN §7.1 六级优先级（含群邀请前置容量风控与好友等级门槛）。纯函数。"""
     is_invite = kind == KIND_GROUP_INVITE
     # 1. 全局拒绝
     if (kind == KIND_FRIEND and cfg.approval.auto_reject_friend) or (
@@ -81,12 +140,17 @@ def auto_decide(
     capacity = cfg.risk.max_group_capacity
     if is_invite and capacity > 0 and group_count >= capacity:
         return AutoDecision("reject", f"已加群数 {group_count} 达到容量上限 {capacity}")
-    # 4. 全局同意
+    # 4. 好友申请 QQ 等级门槛（必须先于全局同意：门槛就是用来压住 auto_agree 的）
+    if kind == KIND_FRIEND:
+        by_level = _decide_by_level(qq_level, cfg)
+        if by_level is not None:
+            return by_level
+    # 5. 全局同意
     if (kind == KIND_FRIEND and cfg.approval.auto_agree_friend) or (
         is_invite and cfg.approval.auto_agree_group
     ):
         return AutoDecision("approve", "配置了全局同意")
-    # 5. 入待审队列
+    # 6. 入待审队列
     return AutoDecision("queue", "")
 
 
@@ -172,24 +236,29 @@ class ApprovalService:
             "group", group_id or ""
         )
         group_count = await self._count_groups(self_id) if kind == KIND_GROUP_INVITE else 0
+        # 事实探测须先于决策：QQ 等级门槛是 auto_decide 的入参（§7.1 第 4 级）
+        facts = await self._gather_facts(parsed, self_id)
         decision = auto_decide(
-            kind, parsed.user_id, group_id, is_black_user, is_black_group, group_count, self._cfg
+            kind, parsed.user_id, group_id, is_black_user, is_black_group, group_count,
+            self._cfg, qq_level=facts.qq_level,
         )
-        nickname, group_name = await self._enrich(parsed, self_id)
+        if decision.action == "queue" and decision.reason:
+            logger.info("申请入队：user=%s kind=%s 原因=%s", parsed.user_id, kind, decision.reason)
         now = int(self._clock())
         request_id = await self._store.insert_request(
             kind=kind,
             flag=parsed.flag,
             user_id=parsed.user_id,
-            nickname=nickname,
+            nickname=facts.nickname,
             group_id=group_id,
-            group_name=group_name,
+            group_name=facts.group_name,
             comment=texts.truncate_untrusted(
                 getattr(parsed, "comment", ""), texts.COMMENT_LIMIT
             ),
             self_id=self_id,
             platform_id=platform_id,
             expires_at=now + self._cfg.approval.flag_ttl_hours * 3600,
+            payload=_level_payload(facts.qq_level),
             now=now,
         )
         row = await self._store.get_request(request_id)
@@ -212,57 +281,84 @@ class ApprovalService:
             logger.warning("get_group_list 失败，容量风控跳过：self_id=%s err=%s", self_id, exc)
             return 0
 
-    async def _enrich(
+    async def _gather_facts(
         self, parsed: FriendRequestEvent | GroupInviteEvent, self_id: str
-    ) -> tuple[str, str]:
-        """拉取昵称/群名（逐项容错，失败留空）；返回值已截断净化。"""
+    ) -> RequestFacts:
+        """拉取昵称 / QQ 等级 / 群名（逐项容错，失败留空）；文本已截断净化。"""
         client = self._client_getter(self_id)
-        nickname = ""
+        info = await onebot.fetch_stranger_info(client, self_id, parsed.user_id)
         group_name = ""
-        if client is not None:
-            try:
-                info = await client.call_action(
-                    "get_stranger_info", user_id=int(parsed.user_id), self_id=int(self_id)
-                )
-                nickname = str((info or {}).get("nickname", ""))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("get_stranger_info 失败：%s", exc)
-            if isinstance(parsed, GroupInviteEvent):
-                try:
-                    info = await client.call_action(
-                        "get_group_info", group_id=int(parsed.group_id), self_id=int(self_id)
-                    )
-                    group_name = str((info or {}).get("group_name", ""))
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("get_group_info 失败：%s", exc)
-        return (
-            texts.truncate_untrusted(nickname, texts.NICKNAME_LIMIT),
-            texts.truncate_untrusted(group_name, texts.GROUP_NAME_LIMIT),
+        if isinstance(parsed, GroupInviteEvent):
+            group_name = await self._resolve_group_name(client, self_id, parsed.group_id)
+        return RequestFacts(
+            nickname=texts.truncate_untrusted(
+                str(info.get("nickname", "") or ""), texts.NICKNAME_LIMIT
+            ),
+            group_name=texts.truncate_untrusted(group_name, texts.GROUP_NAME_LIMIT),
+            qq_level=onebot.extract_qq_level(info),
         )
+
+    async def _resolve_group_name(self, client: Any, self_id: str, group_id: str) -> str:
+        """群邀请的群名：协议端强刷查询 → 历史 ToS 快照兜底 → 留空。
+
+        邀请到达时 Bot 还没进群，协议端缓存里没有这个群（fetch_group_info 已用
+        no_cache 强刷应对）；若协议端仍查不到，Bot 曾经待过该群的话 tos_status
+        里还留着当时的群名快照，比只给管理员一串群号强。
+        """
+        info = await onebot.fetch_group_info(client, self_id, group_id)
+        name = str(info.get("group_name", "") or "")
+        if name:
+            return name
+        row = await self._store.get_tos(group_id, self_id)
+        if row is not None and row.group_name:
+            return row.group_name
+        logger.info("群 %s 的群名探测不到，通知里将只显示群号", group_id)
+        return ""
+
+    def _cooldown_passed(self, row: RequestRow) -> bool:
+        """同源（kind+申请人+群+账号）通知冷却闸门（§7.1 去重）；放行时记录时间戳。
+
+        待审通知与自动处理通知共用这一把闸：反复申请刷屏的是"同一个来源"而不是
+        "某一种通知"，两条路径各记一套冷却等于给刷屏留了一半的口子。
+        """
+        key = (row.kind, row.user_id, row.group_id or "", row.self_id)
+        now = self._clock()
+        last = self._last_notified.get(key)
+        if last is not None and now - last < self._cfg.approval.renotify_cooldown_minutes * 60:
+            logger.info("同源通知冷却中，跳过：%s", key)
+            return False
+        self._last_notified[key] = now
+        return True
 
     async def _notify_pending(self, row: RequestRow) -> None:
         """待审通知：模板 approval_notice；同源冷却内不重复通知（§7.1 去重）。"""
-        key = (row.kind, row.user_id, row.group_id or "", row.self_id)
-        now = self._clock()
-        cooldown = self._cfg.approval.renotify_cooldown_minutes * 60
-        last = self._last_notified.get(key)
-        if last is not None and now - last < cooldown:
-            logger.info("待审通知冷却中，跳过：%s", key)
+        if not self._cooldown_passed(row):
             return
-        self._last_notified[key] = now
         text = texts.render(
             self._cfg,
             "approval_notice",
             request_id=row.id,
             kind_text=KIND_TEXTS[row.kind],
-            nickname=row.nickname or "未知",
-            user_id=row.user_id,
-            group_name=row.group_name or "-",
-            group_id=row.group_id or "-",
-            comment=row.comment or "-",
             expire_hours=self._cfg.approval.flag_ttl_hours,
+            **self._describe_row(row),
         )
         await self._notifier.send_admin(text, category="approval")
+
+    @staticmethod
+    def _describe_row(row: RequestRow) -> dict[str, str]:
+        """通知模板里描述"这条申请是谁/哪个群"的公共占位符。
+
+        群名探测不到时回落成"未知群名"而不是 "-"：管理员看到 "-" 分不清是
+        "这条申请与群无关"还是"群名没查出来"，而群号本身在下一个括号里已给出。
+        """
+        return {
+            "nickname": row.nickname or "未知",
+            "user_id": row.user_id,
+            "level_text": _level_text(row),
+            "group_name": row.group_name or ("未知群名" if row.group_id else "-"),
+            "group_id": row.group_id or "-",
+            "comment": row.comment or "-",
+        }
 
     async def _execute_auto(self, row: RequestRow, decision: AutoDecision) -> None:
         """自动同意/拒绝：CAS 认领 → 调 API → 落终态与审计（decided_by='auto'）。"""
@@ -281,8 +377,40 @@ class ApprovalService:
             "auto",
             "auto",
         )
+        await self._notify_auto_result(claimed, decision.action, status, reason)
         if status == "rejected":
             await self._maybe_auto_block(claimed.user_id)
+
+    async def _notify_auto_result(
+        self, row: RequestRow, action: str, status: str, reason: str
+    ) -> None:
+        """自动同意/拒绝也要通知管理员（模板 approval_auto_result）。
+
+        自动决策同样会改变 Bot 的好友/群关系，管理员必须留有知情通道——否则
+        开了 auto_agree_friend 就等于"谁加都放进来且没人知道"。执行失败
+        （status=failed）时如实说明是"失败"而不是"已自动同意"。
+        与待审通知同 category=approval，沿用 Notifier 的合并窗口防刷屏。
+        同源冷却对成功的自动处理生效（否则开了 auto_reject 就成了刷屏放大器），
+        但**失败必报**：执行失败要人介入，压掉重试失败等于把故障藏起来。
+        """
+        if not self._cfg.approval.notify_auto_decision:
+            return
+        if status != "failed" and not self._cooldown_passed(row):
+            return
+        action_text = ACTION_TEXTS.get(action, action)
+        status_text = f"自动{action_text}失败" if status == "failed" else f"已自动{action_text}"
+        await self._notifier.send_admin(
+            texts.render(
+                self._cfg,
+                "approval_auto_result",
+                request_id=row.id,
+                kind_text=KIND_TEXTS[row.kind],
+                status_text=status_text,
+                reason=reason or "-",
+                **self._describe_row(row),
+            ),
+            category="approval",
+        )
 
     async def _call_set_request(self, row: RequestRow, approve: bool, reason: str) -> str | None:
         """用行内 self_id 调 set_*_request（§7.2）；成功返回 None，失败返回原因。"""
@@ -434,13 +562,7 @@ class ApprovalService:
             and self._cfg.approval.notify_applicant
         ):
             await self._schedule_welcome(row)
-        if row.kind == KIND_FRIEND:
-            target = row.nickname or row.user_id
-        elif row.kind == KIND_MUTE_USER:
-            target = row.user_id
-        else:
-            target = row.group_id
-        return f"审批 #{row.id} 已{action_text}（{KIND_TEXTS[row.kind]}：{target}）。"
+        return f"审批 #{row.id} 已{action_text}（{KIND_TEXTS[row.kind]}：{_target_text(row)}）。"
 
     async def _block_request_target(self, row: RequestRow, operator: str, reason: str) -> None:
         """拉黑 = 拒绝 + 黑名单（source=approval，§7.2）。
@@ -510,8 +632,9 @@ class ApprovalService:
                 continue
             remaining = max(int((row.expires_at - now) // 3600), 0)
             body = f"#{row.id} {KIND_TEXTS[row.kind]} {row.nickname or '未知'}（{row.user_id}）"
+            body += f" Lv.{_level_text(row)}"
             if row.kind == KIND_GROUP_INVITE:
-                body += f" → 群 {row.group_name or '-'}（{row.group_id}）"
+                body += f" → 群 {row.group_name or '未知群名'}（{row.group_id}）"
             lines.append(f"{body}，剩余 {remaining} 小时")
         lines.append("回复「审批 同意/拒绝/拉黑 <编号> [理由]」处理。")
         return "\n".join(lines)

@@ -52,6 +52,20 @@ def _get_str(raw: Mapping[str, Any], key: str, default: str) -> str:
     return default
 
 
+def _get_choice(
+    raw: Mapping[str, Any], key: str, allowed: frozenset[str], default: str
+) -> str:
+    """枚举型字符串配置：不在允许集合内回退默认值并 warning（系统边界验证）。"""
+    value = _get_str(raw, key, default).strip()
+    if value in allowed:
+        return value
+    logger.warning(
+        "配置 %s=%r 不在允许取值 %s 内，回退默认值 %r",
+        key, value, sorted(allowed), default,
+    )
+    return default
+
+
 def _get_str_list(raw: Mapping[str, Any], key: str) -> list[str]:
     value = raw.get(key)
     if not isinstance(value, list):
@@ -82,6 +96,10 @@ class TosConfig:
             self.remind_before_hours = clamped
 
 
+LOW_LEVEL_ACTIONS: frozenset[str] = frozenset({"reject", "queue"})
+"""QQ 等级不达标时的处置方式：直接拒绝 / 转人工审核（DESIGN §7.1 第 4 级）。"""
+
+
 class ApprovalConfig:
     def __init__(self, raw: Mapping[str, Any]) -> None:
         self.manage_group: str = _get_str(raw, "manage_group", "")
@@ -91,6 +109,11 @@ class ApprovalConfig:
         self.auto_agree_group: bool = _get_bool(raw, "auto_agree_group", False)
         self.auto_reject_group: bool = _get_bool(raw, "auto_reject_group", False)
         self.notify_applicant: bool = _get_bool(raw, "notify_applicant", False)
+        self.notify_auto_decision: bool = _get_bool(raw, "notify_auto_decision", True)
+        self.friend_min_level: int = _get_int(raw, "friend_min_level", 0)
+        self.friend_low_level_action: str = _get_choice(
+            raw, "friend_low_level_action", LOW_LEVEL_ACTIONS, "queue"
+        )
         self.flag_ttl_hours: int = _get_int(raw, "flag_ttl_hours", 72)
         self.renotify_cooldown_minutes: int = _get_int(raw, "renotify_cooldown_minutes", 30)
         self.auto_block_after_rejects: int = _get_int(raw, "auto_block_after_rejects", 0)

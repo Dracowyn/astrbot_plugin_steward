@@ -126,7 +126,9 @@ CREATE INDEX idx_mutes_user    ON mutes (user_id, status);
 CREATE INDEX idx_mutes_expire  ON mutes (status, until_ts);
 CREATE INDEX idx_mutes_created ON mutes (created_at);
 
--- 提议载荷（leave_group / mute_user 的结构化参数，DESIGN §17.6）
+-- 行载荷（按 kind 分流的结构化参数，各 kind 的键互不重叠）：
+--   leave_group / mute_user -> 提议参数（reason/tier/trigger_summary，DESIGN §17.6）
+--   friend / group_invite   -> {"qq_level": N} 申请人 QQ 等级（DESIGN §7.1 等级门槛）
 ALTER TABLE requests ADD COLUMN payload TEXT DEFAULT '';
 """
 

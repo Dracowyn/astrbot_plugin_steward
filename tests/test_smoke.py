@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import py_compile
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,7 +26,9 @@ def test_required_files_exist() -> None:
 def test_metadata_declares_plugin_identity() -> None:
     content = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_steward" in content
-    assert "version: 0.1.0" in content
+    # 只校验版本号存在且是合法语义化版本，不钉死具体数值——
+    # 钉死等于每次发版都要顺手改一次测试，改的还是与被测意图无关的一行。
+    assert re.search(r"^version: \d+\.\d+\.\d+$", content, re.MULTILINE)
     assert "author: Dracowyn" in content
     assert "aiocqhttp" in content
 

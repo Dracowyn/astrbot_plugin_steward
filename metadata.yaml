@@ -1,7 +1,7 @@
 name: astrbot_plugin_steward
 display_name: QQ 管家
 desc: QQ 管家：好友申请/群邀请审批、群与好友关系管理、群事件通知、服务条款（ToS）与入群风控。
-version: 0.1.0
+version: 0.2.0
 author: Dracowyn
 repo: https://github.com/Dracowyn/astrbot_plugin_steward
 support_platforms:

@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import texts
+from . import onebot, texts
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -235,13 +235,21 @@ class RiskService:
             return
         await self._call(self_id, "send_group_msg", group_id=group_id, message=text)
 
+    async def _group_info(self, self_id: str, group_id: str) -> dict[str, Any]:
+        """群信息查询（no_cache 强刷优先）；探测失败返回 {}（fail-open）。
+
+        入群 notice 到达时协议端的群列表缓存往往还没刷新，不带 no_cache 查回来的
+        group_name 是空的——这正是"通知里群名变成一串群号"的根因（见 core/onebot.py）。
+        """
+        return await onebot.fetch_group_info(self._client_getter(self_id), self_id, group_id)
+
     async def _display_group_name(
         self, self_id: str, group_id: str, *, in_group: bool = True
     ) -> str:
         """通知用群名：在群则实时查询，否则回退 tos_status 快照，最后回退群号。"""
         if in_group:
-            info = await self._call(self_id, "get_group_info", group_id=group_id)
-            if isinstance(info, dict) and info.get("group_name"):
+            info = await self._group_info(self_id, group_id)
+            if info.get("group_name"):
                 return texts.truncate_untrusted(str(info["group_name"]), texts.GROUP_NAME_LIMIT)
         row = await self._store.get_tos(group_id, self_id)
         if row and row.group_name:
@@ -465,15 +473,15 @@ class RiskService:
     async def _gather_join_facts(self, group_id: str, self_id: str) -> JoinFacts:
         """采集 §9.2 判定所需事实；每项探测失败 -> None（fail-open，_call 内已记日志）。"""
         is_black = await self._store.is_blacklisted("group", group_id)
-        info = await self._call(self_id, "get_group_info", group_id=int(group_id))
-        member_count: int | None = None
-        group_name = ""
-        if isinstance(info, dict):
-            raw_count = info.get("member_count")
-            member_count = int(raw_count) if raw_count else None
-            group_name = texts.truncate_untrusted(
-                str(info.get("group_name", "")), texts.GROUP_NAME_LIMIT
-            )
+        info = await self._group_info(self_id, group_id)
+        raw_count = info.get("member_count")
+        member_count = int(raw_count) if raw_count else None
+        group_name = texts.truncate_untrusted(
+            str(info.get("group_name", "") or ""), texts.GROUP_NAME_LIMIT
+        )
+        if not group_name:
+            snapshot = await self._store.get_tos(group_id, self_id)
+            group_name = snapshot.group_name if snapshot and snapshot.group_name else ""
         groups = await self._call(self_id, "get_group_list")
         bot_group_count = len(groups) if isinstance(groups, list) else None
         mutual_hit = await self._check_mutual(group_id, self_id, member_count)

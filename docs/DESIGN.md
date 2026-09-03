@@ -115,6 +115,14 @@ filter 装饰器上**——框架对同一 handler 的后续装饰器 kwargs 会
   实现，不依赖），因此自举、对账、WebUI 账号列表都以该注册表为准；目标账号 client 不可用时
   返回明确错误。
 - 所有平台调用显式 try/except；批量操作逐项容错，末尾汇总成功/失败清单。
+- **昵称/群名/等级探测统一走 `core/onebot.py`**：`get_group_info` / `get_stranger_info`
+  默认读协议端本地缓存，而缓存里只有"已经认识"的对象——未加入的群（群邀请）、刚被拉进的
+  新群（入群 notice）、非好友的申请人都不在其中，不带 `no_cache` 查回来的群名/昵称是空的
+  （管理员通知里只剩一串群号即由此而来）。故统一做两级探测：**先走便宜的缓存查询，
+  查空或报错才升级为 `no_cache=true` 强刷**，两次都拿不到才留空；群名还可回退
+  `tos_status` 里的历史快照。顺序不能反过来——Bot 已经在的群、已经是好友的人缓存本就
+  是对的，一律强刷等于给每条 notice 都加一次服务器往返，而 notice 恰是滥用检测
+  （反复设/撤管理员刷屏）的热路径。探测类失败一律 fail-open 返回空字典，绝不阻断主流程（§14）。
 
 ### 4.3 并发模型（v2 修订）
 
@@ -306,15 +314,25 @@ tos.enabled=false→true：所有 deadline 已过期的 pending 行重算 deadli
 3. **群邀请前置风控**（v2 前移）：Bot 已加群数 ≥ `risk.max_group_capacity` → 拒绝
    （黑名单/容量在审批阶段就能判定，不必先同意入群再退，避免"同意→入群→风控退群→
    再邀请"死循环）
-4. `auto_agree_friend` / `auto_agree_group` 全局同意
-5. 都不命中 → 入 `requests`（status=pending，expires_at=now+`approval.flag_ttl_hours`），
-   通知管理员（模板 `texts.approval_notice`，含编号/昵称/QQ/群/验证信息，**不含 flag**）
+4. **好友申请 QQ 等级门槛**（v4 追加）：`approval.friend_min_level`>0 且申请人等级低于该值
+   → 按 `approval.friend_low_level_action` 处置（`reject`=直接拒绝，`queue`=转人工审核）。
+   必须排在全局同意之前——门槛就是用来压住 `auto_agree_friend` 的。
+   等级由 `get_stranger_info` 探测（`core/onebot.py`，缓存优先 + `no_cache` 强刷兜底）；
+   **探测不到时既不放行也不误杀，一律转人工审核**：协议端普遍在不上报等级时填 0，
+   按"0 级"直接拒绝会误伤全部申请人，按"跳过检查"放行则等于门槛形同虚设
+5. `auto_agree_friend` / `auto_agree_group` 全局同意
+6. 都不命中 → 入 `requests`（status=pending，expires_at=now+`approval.flag_ttl_hours`），
+   通知管理员（模板 `texts.approval_notice`，含编号/昵称/QQ/QQ 等级/群/验证信息，**不含 flag**）
 
 **去重**：插入前把同 `(kind, user_id, group_id, self_id)` 的旧 pending 行置 `expired`
 （新申请携带新 flag，旧 flag 已作废），并对同一来源 `approval.renotify_cooldown_minutes`
 （默认 30）内不重复通知，只更新记录——防止反复申请刷爆管理员消息。
 可选熔断：同一 user 被拒 ≥ `approval.auto_block_after_rejects`（默认 0=关闭）次后自动拉黑。
-自动决策同样落 `requests`（decided_by='auto'）与 `audit_log`。
+自动决策同样落 `requests`（decided_by='auto'）与 `audit_log`，并**同样通知管理员**
+（模板 `texts.approval_auto_result`，受 `approval.notify_auto_decision` 控制，默认开）——
+自动同意/拒绝一样会改变 Bot 的好友与群关系，没有通知就等于"谁加都放进来且没人知道"。
+该通知与待审通知共用上述同源冷却闸门（反复申请刷屏的是同一个来源，不是某一种通知），
+但**执行失败必报**：失败要人介入，压掉重试失败等于把故障藏起来。
 
 ### 7.2 人工审批
 
@@ -475,7 +493,10 @@ README 建议用户在 WebUI 组件页再把工具配置为 admin 双保险。
   `agree_command`(默认"同意条款")、`reject_command`(默认"拒绝条款")
 - `approval`：`manage_group`(string，该群自动豁免条款)、`approvers`(list)、
   `auto_agree_friend/auto_reject_friend/auto_agree_group/auto_reject_group`(false)、
-  `notify_applicant`(**false**)、`flag_ttl_hours`(72)、`renotify_cooldown_minutes`(30)、
+  `notify_applicant`(**false**)、`notify_auto_decision`(**true**，自动同意/拒绝也通知管理员)、
+  `friend_min_level`(0=关闭，好友申请 QQ 等级门槛)、
+  `friend_low_level_action`("queue"|"reject"，默认 queue)、
+  `flag_ttl_hours`(72)、`renotify_cooldown_minutes`(30)、
   `auto_block_after_rejects`(0=关闭)
 - `risk`：`min_group_size`(0)、`max_group_size`(0)、`max_group_capacity`(0)、
   `max_ban_days`(0)、`mutual_blacklist`(list)、`kick_block_user`(true)、

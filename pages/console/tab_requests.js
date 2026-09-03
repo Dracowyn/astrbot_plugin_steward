@@ -24,6 +24,18 @@ async function handleDecide(state, row, action) {
   }
 }
 
+// 好友申请的 QQ 等级落在 requests.payload 里（后端 core/approval.py 写入）；
+// payload 也承载提议参数，故按"没有 qq_level 就是未知"处理，不做强校验。
+function levelFor(row) {
+  let level = null;
+  try {
+    level = JSON.parse(row.payload || "{}").qq_level;
+  } catch {
+    level = null;
+  }
+  return Number.isInteger(level) && level > 0 ? String(level) : "未知";
+}
+
 function targetFor(row) {
   if (row.kind === "group_invite" || row.kind === "leave_group") {
     return row.group_name || row.group_id || "-";
@@ -52,6 +64,7 @@ function renderRow(state, row) {
     el("td", {}, String(row.id)),
     el("td", {}, KIND_LABELS[row.kind] || row.kind),
     el("td", {}, `${row.nickname || "-"}（${row.user_id}）`),
+    el("td", {}, levelFor(row)),
     el("td", {}, target),
     el("td", {}, row.status),
     actionsCell,

@@ -27,6 +27,9 @@ def test_defaults_from_empty_mapping() -> None:
     assert cfg.approval.approvers == []
     assert cfg.approval.auto_agree_friend is False
     assert cfg.approval.notify_applicant is False
+    assert cfg.approval.notify_auto_decision is True   # 自动处理默认也通知管理员
+    assert cfg.approval.friend_min_level == 0          # 0=不启用 QQ 等级门槛
+    assert cfg.approval.friend_low_level_action == "queue"
     assert cfg.approval.flag_ttl_hours == 72
     assert cfg.approval.renotify_cooldown_minutes == 30
     assert cfg.approval.auto_block_after_rejects == 0
@@ -143,6 +146,7 @@ TEXT_KEYS = {
     "tos_waiting_hint",
     "approval_notice",
     "approval_waiting",
+    "approval_auto_result",
     "approval_result",
     "notice_admin_set",
     "notice_admin_set_reply",
@@ -183,3 +187,18 @@ def test_conf_schema_covers_all_groups_and_keys() -> None:
         assert item["type"] == "text", key
         assert item["default"] == "", key  # 留空用内置默认
         assert "description" in item, key
+
+
+def test_friend_low_level_action_accepts_allowed_values() -> None:
+    for value in ("queue", "reject"):
+        cfg = StewardConfig({"approval": {"friend_low_level_action": value}})
+        assert cfg.approval.friend_low_level_action == value
+    spaced = StewardConfig({"approval": {"friend_low_level_action": "  reject "}})
+    assert spaced.approval.friend_low_level_action == "reject"
+
+
+def test_friend_low_level_action_falls_back_on_illegal_value(caplog) -> None:
+    with caplog.at_level(logging.WARNING):
+        cfg = StewardConfig({"approval": {"friend_low_level_action": "block"}})
+    assert cfg.approval.friend_low_level_action == "queue"  # 未知取值回退默认（系统边界验证）
+    assert any("friend_low_level_action" in r.getMessage() for r in caplog.records)
